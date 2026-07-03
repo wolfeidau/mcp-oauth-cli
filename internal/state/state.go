@@ -1,0 +1,181 @@
+package state
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/oauthex"
+)
+
+const DefaultPath = ".mcp-oauth-cli/state.json"
+
+type State struct {
+	ServerURL        string                  `json:"server_url,omitempty"`
+	RedirectURL      string                  `json:"redirect_url,omitempty"`
+	Protected        *ProtectedResourceState `json:"protected_resource,omitempty"`
+	AuthServer       *oauthex.AuthServerMeta `json:"auth_server,omitempty"`
+	Client           *ClientState            `json:"client,omitempty"`
+	Authorization    *AuthorizationState     `json:"authorization,omitempty"`
+	Token            *TokenState             `json:"token,omitempty"`
+	TokenHistory     []TokenState            `json:"token_history,omitempty"`
+	Calls            []CallRecord            `json:"calls,omitempty"`
+	RotationAttempts []RotationAttempt       `json:"rotation_attempts,omitempty"`
+	OldRefreshChecks []OldRefreshTokenCheck  `json:"old_refresh_checks,omitempty"`
+}
+
+type ProtectedResourceState struct {
+	MetadataURL string                             `json:"metadata_url,omitempty"`
+	Metadata    *oauthex.ProtectedResourceMetadata `json:"metadata,omitempty"`
+}
+
+type ClientState struct {
+	Mode                    string                              `json:"mode,omitempty"`
+	ClientID                string                              `json:"client_id,omitempty"`
+	ClientSecret            string                              `json:"client_secret,omitempty"`
+	TokenEndpointAuthMethod string                              `json:"token_endpoint_auth_method,omitempty"`
+	Registration            *oauthex.ClientRegistrationResponse `json:"registration,omitempty"`
+}
+
+type AuthorizationState struct {
+	AuthURL    string    `json:"auth_url,omitempty"`
+	Code       string    `json:"code,omitempty"`
+	State      string    `json:"state,omitempty"`
+	ReceivedAt time.Time `json:"received_at,omitempty"`
+}
+
+type TokenState struct {
+	AccessToken        string          `json:"access_token,omitempty"`
+	TokenType          string          `json:"token_type,omitempty"`
+	RefreshToken       string          `json:"refresh_token,omitempty"`
+	Expiry             time.Time       `json:"expiry,omitempty"`
+	Scope              string          `json:"scope,omitempty"`
+	AccessFingerprint  string          `json:"access_fingerprint,omitempty"`
+	RefreshFingerprint string          `json:"refresh_fingerprint,omitempty"`
+	ReceivedAt         time.Time       `json:"received_at,omitempty"`
+	Raw                json.RawMessage `json:"raw,omitempty"`
+}
+
+type CallRecord struct {
+	Method    string    `json:"method"`
+	OK        bool      `json:"ok"`
+	Summary   string    `json:"summary,omitempty"`
+	Error     string    `json:"error,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type RotationAttempt struct {
+	Iteration         int       `json:"iteration"`
+	BeforeFingerprint string    `json:"before_fingerprint,omitempty"`
+	AfterFingerprint  string    `json:"after_fingerprint,omitempty"`
+	Rotated           bool      `json:"rotated"`
+	Error             string    `json:"error,omitempty"`
+	CreatedAt         time.Time `json:"created_at"`
+}
+
+type OldRefreshTokenCheck struct {
+	HistoryIndex          int       `json:"history_index"`
+	OriginalReceivedAt    time.Time `json:"original_received_at,omitempty"`
+	RefreshFingerprint    string    `json:"refresh_fingerprint,omitempty"`
+	Usable                bool      `json:"usable"`
+	NewAccessFingerprint  string    `json:"new_access_fingerprint,omitempty"`
+	NewRefreshFingerprint string    `json:"new_refresh_fingerprint,omitempty"`
+	RefreshTokenRotated   bool      `json:"refresh_token_rotated"`
+	RefreshTokenReused    bool      `json:"refresh_token_reused"`
+	Error                 string    `json:"error,omitempty"`
+	CheckedAt             time.Time `json:"checked_at"`
+}
+
+func Load(path string) (*State, error) {
+	if path == "" {
+		path = DefaultPath
+	}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return &State{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var st State
+	if err := json.Unmarshal(data, &st); err != nil {
+		return nil, err
+	}
+	return &st, nil
+}
+
+func Save(path string, st *State) error {
+	if path == "" {
+		path = DefaultPath
+	}
+	if st == nil {
+		return errors.New("state is nil")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(data, '\n'), 0o600)
+}
+
+func (s *State) RequireServer() error {
+	if s.ServerURL == "" {
+		return errors.New("server URL is missing; run discover first or pass --server")
+	}
+	return nil
+}
+
+func (s *State) RequireAuthServer() error {
+	if s.AuthServer == nil {
+		return errors.New("authorization server metadata is missing; run discover first")
+	}
+	return nil
+}
+
+func (s *State) RequireClient() error {
+	if s.Client == nil || s.Client.ClientID == "" {
+		return errors.New("client registration is missing; run register first or pass client credentials")
+	}
+	return nil
+}
+
+func (s *State) RequireToken() error {
+	if s.Token == nil || s.Token.AccessToken == "" {
+		return errors.New("access token is missing; run authorize or token first")
+	}
+	return nil
+}
+
+func SetToken(st *State, tok TokenState) {
+	tok.ReceivedAt = time.Now().UTC()
+	tok.AccessFingerprint = Fingerprint(tok.AccessToken)
+	tok.RefreshFingerprint = Fingerprint(tok.RefreshToken)
+	if st.Token != nil {
+		st.TokenHistory = append(st.TokenHistory, *st.Token)
+	}
+	st.Token = &tok
+}
+
+func Fingerprint(secret string) string {
+	if secret == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(secret))
+	return hex.EncodeToString(sum[:])[:16]
+}
+
+func Redacted(secret string) string {
+	fp := Fingerprint(secret)
+	if fp == "" {
+		return ""
+	}
+	return fmt.Sprintf("sha256:%s", fp)
+}
