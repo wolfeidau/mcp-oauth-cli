@@ -2,21 +2,26 @@ package mcptest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"golang.org/x/oauth2"
 
+	"github.com/wolfeidau/mcp-oauth-cli/internal/app"
 	"github.com/wolfeidau/mcp-oauth-cli/internal/state"
 )
 
 type StaticOAuthHandler struct {
 	Token *oauth2.Token
 }
+
+var ErrSavedTokenRejected = errors.New("saved token was rejected; refresh or re-authorize")
 
 var _ auth.OAuthHandler = (*StaticOAuthHandler)(nil)
 
@@ -28,7 +33,14 @@ func (h *StaticOAuthHandler) TokenSource(context.Context) (oauth2.TokenSource, e
 }
 
 func (*StaticOAuthHandler) Authorize(context.Context, *http.Request, *http.Response) error {
-	return fmt.Errorf("saved token was rejected; refresh or re-authorize")
+	return ErrSavedTokenRejected
+}
+
+func IsSavedTokenRejected(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, ErrSavedTokenRejected) || strings.Contains(err.Error(), ErrSavedTokenRejected.Error())
 }
 
 type CallResult struct {
@@ -36,14 +48,15 @@ type CallResult struct {
 	Summary string
 }
 
-func ConnectWithHandler(ctx context.Context, serverURL string, handler auth.OAuthHandler, logger *slog.Logger) (*mcp.ClientSession, error) {
+func ConnectWithHandler(ctx context.Context, serverURL string, handler auth.OAuthHandler, httpClient *http.Client, version string, logger *slog.Logger) (*mcp.ClientSession, error) {
 	transport := &mcp.StreamableClientTransport{
 		Endpoint:             serverURL,
+		HTTPClient:           httpClient,
 		OAuthHandler:         handler,
 		DisableStandaloneSSE: true,
 	}
 	_ = logger
-	client := mcp.NewClient(&mcp.Implementation{Name: "mcp-oauth-cli", Version: "0.1.0"}, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: app.Name, Version: version}, nil)
 	session, err := client.Connect(ctx, transport, nil)
 	if err != nil {
 		return nil, err
@@ -51,14 +64,14 @@ func ConnectWithHandler(ctx context.Context, serverURL string, handler auth.OAut
 	return session, nil
 }
 
-func Call(ctx context.Context, st *state.State, method string, logger *slog.Logger) (*CallResult, error) {
+func Call(ctx context.Context, st *state.State, method string, httpClient *http.Client, version string, logger *slog.Logger) (*CallResult, error) {
 	if err := st.RequireServer(); err != nil {
 		return nil, err
 	}
 	if err := st.RequireToken(); err != nil {
 		return nil, err
 	}
-	session, err := ConnectWithHandler(ctx, st.ServerURL, &StaticOAuthHandler{Token: oauthToken(st.Token)}, logger)
+	session, err := ConnectWithHandler(ctx, st.ServerURL, &StaticOAuthHandler{Token: oauthToken(st.Token)}, httpClient, version, logger)
 	if err != nil {
 		return nil, err
 	}
