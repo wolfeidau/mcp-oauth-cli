@@ -12,11 +12,14 @@ import (
 
 	"github.com/alecthomas/kong"
 
+	"github.com/wolfeidau/mcp-oauth-cli/internal/app"
 	"github.com/wolfeidau/mcp-oauth-cli/internal/mcptest"
 	"github.com/wolfeidau/mcp-oauth-cli/internal/oauthflow"
 	"github.com/wolfeidau/mcp-oauth-cli/internal/report"
 	"github.com/wolfeidau/mcp-oauth-cli/internal/state"
 )
+
+var version = "0.1.0"
 
 type CLI struct {
 	LogLevel  string `enum:"debug,info,warn,error" default:"info" help:"Log level."`
@@ -35,10 +38,11 @@ type CLI struct {
 }
 
 type Runtime struct {
-	Stdout io.Writer
-	Stderr io.Writer
-	Logger *slog.Logger
-	Client *http.Client
+	Stdout  io.Writer
+	Stderr  io.Writer
+	Logger  *slog.Logger
+	Client  *http.Client
+	Version string
 }
 
 type DiscoverCmd struct {
@@ -131,7 +135,7 @@ func (c *AuthorizeCmd) Run(cli *CLI, rt *Runtime) error {
 		return err
 	}
 	defer closeFn()
-	session, err := mcptest.ConnectWithHandler(context.Background(), st.ServerURL, handler, rt.Logger)
+	session, err := mcptest.ConnectWithHandler(context.Background(), st.ServerURL, handler, rt.Client, rt.Version, rt.Logger)
 	if err != nil {
 		return err
 	}
@@ -193,7 +197,19 @@ func (c *CallCmd) Run(cli *CLI, rt *Runtime) error {
 	if err != nil {
 		return err
 	}
-	res, callErr := mcptest.Call(context.Background(), st, c.Method, rt.Logger)
+	ctx := context.Background()
+	if tokenNeedsRefresh(st.Token, time.Now()) {
+		if err := refreshSavedToken(ctx, st, rt.Client); err != nil {
+			return err
+		}
+	}
+	res, callErr := mcptest.Call(ctx, st, c.Method, rt.Client, rt.Version, rt.Logger)
+	if mcptest.IsSavedTokenRejected(callErr) && st.Token != nil && st.Token.RefreshToken != "" {
+		if err := refreshSavedToken(ctx, st, rt.Client); err != nil {
+			return fmt.Errorf("%w; refresh failed: %v", callErr, err)
+		}
+		res, callErr = mcptest.Call(ctx, st, c.Method, rt.Client, rt.Version, rt.Logger)
+	}
 	mcptest.AppendCall(st, c.Method, res, callErr)
 	if err := state.Save(cli.State, st); err != nil {
 		return err
@@ -223,7 +239,7 @@ func (c *RotateCmd) Run(cli *CLI, rt *Runtime) error {
 		if st.Token != nil {
 			before = st.Token.AccessFingerprint
 		}
-		_, callErr := mcptest.Call(context.Background(), st, c.Method, rt.Logger)
+		_, callErr := mcptest.Call(context.Background(), st, c.Method, rt.Client, rt.Version, rt.Logger)
 		if callErr != nil {
 			st.RotationAttempts = append(st.RotationAttempts, state.RotationAttempt{
 				Iteration: i, BeforeFingerprint: before, Error: callErr.Error(), CreatedAt: time.Now().UTC(),
@@ -241,7 +257,7 @@ func (c *RotateCmd) Run(cli *CLI, rt *Runtime) error {
 			state.SetToken(st, *tok)
 			after = st.Token.AccessFingerprint
 			rotated = before != "" && after != "" && before != after
-			_, err = mcptest.Call(context.Background(), st, c.Method, rt.Logger)
+			_, err = mcptest.Call(context.Background(), st, c.Method, rt.Client, rt.Version, rt.Logger)
 			if err != nil {
 				errMsg = err.Error()
 			}
@@ -319,16 +335,69 @@ func (c *ShowCmd) Run(cli *CLI, rt *Runtime) error {
 func main() {
 	var cli CLI
 	parser := kong.Must(&cli,
-		kong.Name("mcp-oauth-cli"),
+		kong.Name(app.Name),
 		kong.Description("Inspect MCP OAuth flows and test token rotation."),
 		kong.Bind(&cli),
 	)
 	ctx, err := parser.Parse(os.Args[1:])
 	parser.FatalIfErrorf(err)
 	logger := newLogger(os.Stderr, cli.LogLevel, cli.LogFormat)
-	rt := &Runtime{Stdout: os.Stdout, Stderr: os.Stderr, Logger: logger, Client: http.DefaultClient}
+	rt := &Runtime{
+		Stdout:  os.Stdout,
+		Stderr:  os.Stderr,
+		Logger:  logger,
+		Client:  clientWithUserAgent(http.DefaultClient, app.UserAgent(version)),
+		Version: version,
+	}
 	err = ctx.Run(rt)
 	ctx.FatalIfErrorf(err)
+}
+
+type userAgentTransport struct {
+	userAgent string
+	base      http.RoundTripper
+}
+
+func (t userAgentTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	if t.userAgent == "" || req.Header.Get("User-Agent") != "" {
+		return base.RoundTrip(req)
+	}
+	cloned := req.Clone(req.Context())
+	cloned.Header = req.Header.Clone()
+	cloned.Header.Set("User-Agent", t.userAgent)
+	return base.RoundTrip(cloned)
+}
+
+func clientWithUserAgent(client *http.Client, userAgent string) *http.Client {
+	if client == nil {
+		client = http.DefaultClient
+	}
+	withHeader := *client
+	withHeader.Transport = userAgentTransport{
+		userAgent: userAgent,
+		base:      client.Transport,
+	}
+	return &withHeader
+}
+
+func tokenNeedsRefresh(tok *state.TokenState, now time.Time) bool {
+	if tok == nil || tok.RefreshToken == "" || tok.Expiry.IsZero() {
+		return false
+	}
+	return !tok.Expiry.After(now.Add(time.Minute))
+}
+
+func refreshSavedToken(ctx context.Context, st *state.State, client *http.Client) error {
+	tok, err := oauthflow.Refresh(ctx, st, client)
+	if err != nil {
+		return err
+	}
+	state.SetToken(st, *tok)
+	return nil
 }
 
 func newLogger(w io.Writer, level, format string) *slog.Logger {
