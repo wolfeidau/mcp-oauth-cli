@@ -60,9 +60,11 @@ func (c *DiscoverCmd) Run(cli *CLI, rt *Runtime) error {
 	if err != nil {
 		return err
 	}
-	st.ServerURL = c.Server
-	st.Protected = &state.ProtectedResourceState{MetadataURL: res.MetadataURL, Metadata: res.Protected}
-	st.AuthServer = res.AuthServer
+	st.Discovery = &state.DiscoveryState{
+		ServerURL:  c.Server,
+		Protected:  &state.ProtectedResourceState{MetadataURL: res.MetadataURL, Metadata: res.Protected},
+		AuthServer: res.AuthServer,
+	}
 	if err := state.Save(path, st); err != nil {
 		return err
 	}
@@ -110,7 +112,7 @@ func (c *RegisterCmd) Run(cli *CLI, rt *Runtime) error {
 		"has_client_secret":     st.Client.ClientSecret != "",
 		"token_endpoint_auth":   st.Client.TokenEndpointAuthMethod,
 		"redirect_url":          st.RedirectURL,
-		"registration_endpoint": valueOrEmpty(st.AuthServer, func() string { return st.AuthServer.RegistrationEndpoint }),
+		"registration_endpoint": valueOrEmpty(st.Discovery.AuthServer, func() string { return st.Discovery.AuthServer.RegistrationEndpoint }),
 	})
 }
 
@@ -135,7 +137,7 @@ func (c *AuthorizeCmd) Run(cli *CLI, rt *Runtime) error {
 		return err
 	}
 	defer closeFn()
-	session, err := mcptest.ConnectWithHandler(context.Background(), st.ServerURL, handler, rt.Client, rt.Version, rt.Logger)
+	session, err := mcptest.ConnectWithHandler(context.Background(), st.Discovery.ServerURL, handler, rt.Client, rt.Version, rt.Logger)
 	if err != nil {
 		return err
 	}
@@ -153,7 +155,7 @@ func (c *AuthorizeCmd) Run(cli *CLI, rt *Runtime) error {
 	if err := state.Save(cli.State, st); err != nil {
 		return err
 	}
-	report.TokenSummary(rt.Stdout, st.Token, c.DumpSensitive)
+	report.TokenSummary(rt.Stdout, st.CurrentToken, c.DumpSensitive)
 	return nil
 }
 
@@ -180,11 +182,11 @@ func (c *TokenCmd) Run(cli *CLI, rt *Runtime) error {
 	}
 	if c.Export || cli.Format == "json" {
 		if c.DumpSensitive {
-			return report.JSON(rt.Stdout, st.Token)
+			return report.JSON(rt.Stdout, st.CurrentToken)
 		}
-		return report.JSON(rt.Stdout, redactedToken(st.Token))
+		return report.JSON(rt.Stdout, redactedToken(st.CurrentToken))
 	}
-	report.TokenSummary(rt.Stdout, st.Token, c.DumpSensitive)
+	report.TokenSummary(rt.Stdout, st.CurrentToken, c.DumpSensitive)
 	return nil
 }
 
@@ -198,13 +200,13 @@ func (c *CallCmd) Run(cli *CLI, rt *Runtime) error {
 		return err
 	}
 	ctx := context.Background()
-	if tokenNeedsRefresh(st.Token, time.Now()) {
+	if tokenNeedsRefresh(st.CurrentToken, time.Now()) {
 		if err := refreshSavedToken(ctx, st, rt.Client); err != nil {
 			return err
 		}
 	}
 	res, callErr := mcptest.Call(ctx, st, c.Method, rt.Client, rt.Version, rt.Logger)
-	if mcptest.IsSavedTokenRejected(callErr) && st.Token != nil && st.Token.RefreshToken != "" {
+	if mcptest.IsSavedTokenRejected(callErr) && st.CurrentToken != nil && st.CurrentToken.RefreshToken != "" {
 		if err := refreshSavedToken(ctx, st, rt.Client); err != nil {
 			return fmt.Errorf("%w; refresh failed: %v", callErr, err)
 		}
@@ -236,8 +238,8 @@ func (c *RotateCmd) Run(cli *CLI, rt *Runtime) error {
 	}
 	for i := 1; i <= c.Iterations; i++ {
 		before := ""
-		if st.Token != nil {
-			before = st.Token.AccessFingerprint
+		if st.CurrentToken != nil {
+			before = st.CurrentToken.AccessFingerprint
 		}
 		_, callErr := mcptest.Call(context.Background(), st, c.Method, rt.Client, rt.Version, rt.Logger)
 		if callErr != nil {
@@ -255,7 +257,7 @@ func (c *RotateCmd) Run(cli *CLI, rt *Runtime) error {
 			errMsg = err.Error()
 		} else {
 			state.SetToken(st, *tok)
-			after = st.Token.AccessFingerprint
+			after = st.CurrentToken.AccessFingerprint
 			rotated = before != "" && after != "" && before != after
 			_, err = mcptest.Call(context.Background(), st, c.Method, rt.Client, rt.Version, rt.Logger)
 			if err != nil {
@@ -288,12 +290,12 @@ func (c *CheckOldRefreshTokensCmd) Run(cli *CLI, rt *Runtime) error {
 	if err != nil {
 		return err
 	}
-	if len(st.TokenHistory) == 0 && !c.IncludeCurrent {
+	if len(st.PreviousTokens) == 0 && !c.IncludeCurrent {
 		return fmt.Errorf("no historical tokens saved; refresh or rotate first, or pass --include-current")
 	}
-	checks := make([]state.OldRefreshTokenCheck, 0, len(st.TokenHistory)+1)
+	checks := make([]state.OldRefreshTokenCheck, 0, len(st.PreviousTokens)+1)
 	tested := 0
-	for idx, tok := range st.TokenHistory {
+	for idx, tok := range st.PreviousTokens {
 		if tok.RefreshToken == "" {
 			continue
 		}
@@ -303,8 +305,8 @@ func (c *CheckOldRefreshTokensCmd) Run(cli *CLI, rt *Runtime) error {
 		checks = append(checks, checkRefreshToken(context.Background(), st, idx, tok, rt.Client))
 		tested++
 	}
-	if c.IncludeCurrent && st.Token != nil && st.Token.RefreshToken != "" {
-		checks = append(checks, checkRefreshToken(context.Background(), st, -1, *st.Token, rt.Client))
+	if c.IncludeCurrent && st.CurrentToken != nil && st.CurrentToken.RefreshToken != "" {
+		checks = append(checks, checkRefreshToken(context.Background(), st, -1, *st.CurrentToken, rt.Client))
 	}
 	st.OldRefreshChecks = append(st.OldRefreshChecks, checks...)
 	if err := state.Save(cli.State, st); err != nil {
@@ -466,14 +468,14 @@ func redactedState(st *state.State) *state.State {
 		}
 		cp.Client = &client
 	}
-	if st.Token != nil {
-		token := *st.Token
+	if st.CurrentToken != nil {
+		token := *st.CurrentToken
 		token.AccessToken = state.Redacted(token.AccessToken)
 		token.RefreshToken = state.Redacted(token.RefreshToken)
 		token.Raw = nil
-		cp.Token = &token
+		cp.CurrentToken = &token
 	}
-	cp.TokenHistory = nil
+	cp.PreviousTokens = nil
 	return &cp
 }
 

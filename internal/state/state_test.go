@@ -1,6 +1,9 @@
 package state
 
-import "testing"
+import (
+	"encoding/json"
+	"testing"
+)
 
 func TestFingerprint(t *testing.T) {
 	got := Fingerprint("secret-token")
@@ -21,19 +24,84 @@ func TestFingerprint(t *testing.T) {
 func TestSetTokenTracksHistoryAndFingerprints(t *testing.T) {
 	st := &State{}
 	SetToken(st, TokenState{AccessToken: "access-1", RefreshToken: "refresh-1"})
-	if st.Token == nil {
+	if st.CurrentToken == nil {
 		t.Fatal("Token was not set")
 	}
-	if st.Token.AccessFingerprint == "" || st.Token.RefreshFingerprint == "" {
+	if st.CurrentToken.AccessFingerprint == "" || st.CurrentToken.RefreshFingerprint == "" {
 		t.Fatal("token fingerprints were not populated")
 	}
 
-	firstFingerprint := st.Token.AccessFingerprint
+	firstFingerprint := st.CurrentToken.AccessFingerprint
 	SetToken(st, TokenState{AccessToken: "access-2", RefreshToken: "refresh-2"})
-	if len(st.TokenHistory) != 1 {
-		t.Fatalf("TokenHistory length = %d, want 1", len(st.TokenHistory))
+	if len(st.PreviousTokens) != 1 {
+		t.Fatalf("PreviousTokens length = %d, want 1", len(st.PreviousTokens))
 	}
-	if st.TokenHistory[0].AccessFingerprint != firstFingerprint {
-		t.Fatalf("history fingerprint = %q, want %q", st.TokenHistory[0].AccessFingerprint, firstFingerprint)
+	if st.PreviousTokens[0].AccessFingerprint != firstFingerprint {
+		t.Fatalf("history fingerprint = %q, want %q", st.PreviousTokens[0].AccessFingerprint, firstFingerprint)
+	}
+}
+
+func TestStateLoadsLegacyJSON(t *testing.T) {
+	data := []byte(`{
+		"server_url": "https://example.com/mcp",
+		"protected_resource": {"metadata_url": "https://example.com/.well-known/oauth-protected-resource/mcp"},
+		"auth_server": {"issuer": "https://example.com"},
+		"token": {"access_token": "access-current", "refresh_token": "refresh-current"},
+		"token_history": [{"access_token": "access-old", "refresh_token": "refresh-old"}]
+	}`)
+
+	var st State
+	if err := json.Unmarshal(data, &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.Discovery == nil {
+		t.Fatal("legacy discovery fields were not loaded")
+	}
+	if st.Discovery.ServerURL != "https://example.com/mcp" {
+		t.Fatalf("ServerURL = %q", st.Discovery.ServerURL)
+	}
+	if st.Discovery.Protected == nil || st.Discovery.Protected.MetadataURL == "" {
+		t.Fatal("legacy protected resource metadata was not loaded")
+	}
+	if st.Discovery.AuthServer == nil || st.Discovery.AuthServer.Issuer != "https://example.com" {
+		t.Fatalf("legacy auth server was not loaded: %#v", st.Discovery.AuthServer)
+	}
+	if st.CurrentToken == nil || st.CurrentToken.AccessToken != "access-current" {
+		t.Fatalf("legacy token was not loaded: %#v", st.CurrentToken)
+	}
+	if len(st.PreviousTokens) != 1 || st.PreviousTokens[0].AccessToken != "access-old" {
+		t.Fatalf("legacy token history was not loaded: %#v", st.PreviousTokens)
+	}
+}
+
+func TestStateSavesClearJSONKeys(t *testing.T) {
+	st := &State{
+		Discovery: &DiscoveryState{
+			ServerURL: "https://example.com/mcp",
+			Protected: &ProtectedResourceState{
+				MetadataURL: "https://example.com/.well-known/oauth-protected-resource/mcp",
+			},
+		},
+		CurrentToken:   &TokenState{AccessToken: "access-current"},
+		PreviousTokens: []TokenState{{AccessToken: "access-old"}},
+	}
+
+	data, err := json.Marshal(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var topLevel map[string]json.RawMessage
+	if err := json.Unmarshal(data, &topLevel); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"discovery", "current_token", "previous_tokens"} {
+		if _, ok := topLevel[want]; !ok {
+			t.Fatalf("saved JSON missing %s: %s", want, string(data))
+		}
+	}
+	for _, legacy := range []string{"server_url", "protected_resource", "auth_server", "token", "token_history"} {
+		if _, ok := topLevel[legacy]; ok {
+			t.Fatalf("saved JSON contains top-level legacy key %s: %s", legacy, string(data))
+		}
 	}
 }

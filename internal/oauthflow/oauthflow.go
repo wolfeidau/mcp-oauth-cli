@@ -98,7 +98,7 @@ func Register(ctx context.Context, st *state.State, opts RegisterOptions, client
 		}
 		return nil
 	}
-	if st.AuthServer.RegistrationEndpoint == "" {
+	if st.Discovery.AuthServer.RegistrationEndpoint == "" {
 		return errors.New("authorization server has no registration_endpoint; pass --client-id for a pre-registered client")
 	}
 	meta := &oauthex.ClientRegistrationMetadata{
@@ -111,7 +111,7 @@ func Register(ctx context.Context, st *state.State, opts RegisterOptions, client
 	if meta.ClientName == "" {
 		meta.ClientName = "mcp-oauth-cli"
 	}
-	reg, err := oauthex.RegisterClient(ctx, st.AuthServer.RegistrationEndpoint, meta, client)
+	reg, err := oauthex.RegisterClient(ctx, st.Discovery.AuthServer.RegistrationEndpoint, meta, client)
 	if err != nil {
 		return err
 	}
@@ -184,10 +184,10 @@ func Refresh(ctx context.Context, st *state.State, client *http.Client) (*state.
 	if err := st.RequireToken(); err != nil {
 		return nil, err
 	}
-	if st.Token.RefreshToken == "" {
+	if st.CurrentToken.RefreshToken == "" {
 		return nil, errors.New("refresh token is missing; token rotation cannot be exercised")
 	}
-	return RefreshWithToken(ctx, st, st.Token.RefreshToken, client)
+	return RefreshWithToken(ctx, st, st.CurrentToken.RefreshToken, client)
 }
 
 func RefreshWithToken(ctx context.Context, st *state.State, refreshToken string, client *http.Client) (*state.TokenState, error) {
@@ -203,12 +203,12 @@ func RefreshWithToken(ctx context.Context, st *state.State, refreshToken string,
 	form := url.Values{}
 	form.Set("grant_type", "refresh_token")
 	form.Set("refresh_token", refreshToken)
-	if st.Protected != nil && st.Protected.Metadata != nil && st.Protected.Metadata.Resource != "" {
-		form.Set("resource", st.Protected.Metadata.Resource)
-	} else if st.ServerURL != "" {
-		form.Set("resource", st.ServerURL)
+	if st.Discovery.Protected != nil && st.Discovery.Protected.Metadata != nil && st.Discovery.Protected.Metadata.Resource != "" {
+		form.Set("resource", st.Discovery.Protected.Metadata.Resource)
+	} else if st.Discovery.ServerURL != "" {
+		form.Set("resource", st.Discovery.ServerURL)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, st.AuthServer.TokenEndpoint, strings.NewReader(form.Encode()))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, st.Discovery.AuthServer.TokenEndpoint, strings.NewReader(form.Encode()))
 	if err != nil {
 		return nil, err
 	}
