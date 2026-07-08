@@ -32,21 +32,23 @@ func TokenSummary(w io.Writer, tok *state.TokenState, dumpSensitive bool) {
 }
 
 func StateSummary(w io.Writer, st *state.State) {
-	_, _ = fmt.Fprintf(w, "server: %s\n", st.ServerURL)
-	if st.Protected != nil {
-		_, _ = fmt.Fprintf(w, "protected_resource_metadata: %s\n", st.Protected.MetadataURL)
+	if st.Discovery != nil {
+		_, _ = fmt.Fprintf(w, "server: %s\n", st.Discovery.ServerURL)
 	}
-	if st.AuthServer != nil {
-		_, _ = fmt.Fprintf(w, "issuer: %s\n", st.AuthServer.Issuer)
-		_, _ = fmt.Fprintf(w, "authorization_endpoint: %s\n", st.AuthServer.AuthorizationEndpoint)
-		_, _ = fmt.Fprintf(w, "token_endpoint: %s\n", st.AuthServer.TokenEndpoint)
-		_, _ = fmt.Fprintf(w, "registration_endpoint: %s\n", st.AuthServer.RegistrationEndpoint)
+	if st.Discovery != nil && st.Discovery.Protected != nil {
+		_, _ = fmt.Fprintf(w, "protected_resource_metadata: %s\n", st.Discovery.Protected.MetadataURL)
+	}
+	if st.Discovery != nil && st.Discovery.AuthServer != nil {
+		_, _ = fmt.Fprintf(w, "issuer: %s\n", st.Discovery.AuthServer.Issuer)
+		_, _ = fmt.Fprintf(w, "authorization_endpoint: %s\n", st.Discovery.AuthServer.AuthorizationEndpoint)
+		_, _ = fmt.Fprintf(w, "token_endpoint: %s\n", st.Discovery.AuthServer.TokenEndpoint)
+		_, _ = fmt.Fprintf(w, "registration_endpoint: %s\n", st.Discovery.AuthServer.RegistrationEndpoint)
 	}
 	if st.Client != nil {
 		_, _ = fmt.Fprintf(w, "client: %s (%s)\n", st.Client.ClientID, st.Client.Mode)
 	}
-	if st.Token != nil {
-		TokenSummary(w, st.Token, false)
+	if st.CurrentToken != nil {
+		TokenSummary(w, st.CurrentToken, false)
 	}
 }
 

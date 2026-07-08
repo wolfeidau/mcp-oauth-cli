@@ -250,7 +250,7 @@ Rotation results are saved to the state bundle and printed as JSON.
 
 ### 7. Check Old Refresh Tokens
 
-After you have refreshed or rotated at least once, the state bundle contains prior tokens in `token_history`. Use `check-old-refresh-tokens` to test whether those historical refresh tokens are still accepted by the authorization server:
+After you have refreshed or rotated at least once, the state bundle contains prior tokens in `previous_tokens`. Use `check-old-refresh-tokens` to test whether those historical refresh tokens are still accepted by the authorization server:
 
 ```sh
 mcp-oauth-cli check-old-refresh-tokens
@@ -304,6 +304,8 @@ You can also inspect the state file directly:
 ```sh
 jq . .mcp-oauth-cli/state.json
 ```
+
+Discovery metadata is grouped under `discovery`, the active token is under `current_token`, and older tokens are under `previous_tokens`.
 
 ## Full Example
 

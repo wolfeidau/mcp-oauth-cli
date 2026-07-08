@@ -71,7 +71,7 @@ func Call(ctx context.Context, st *state.State, method string, httpClient *http.
 	if err := st.RequireToken(); err != nil {
 		return nil, err
 	}
-	session, err := ConnectWithHandler(ctx, st.ServerURL, &StaticOAuthHandler{Token: oauthToken(st.Token)}, httpClient, version, logger)
+	session, err := ConnectWithHandler(ctx, st.Discovery.ServerURL, &StaticOAuthHandler{Token: oauthToken(st.CurrentToken)}, httpClient, version, logger)
 	if err != nil {
 		return nil, err
 	}

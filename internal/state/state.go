@@ -16,17 +16,68 @@ import (
 const DefaultPath = ".mcp-oauth-cli/state.json"
 
 type State struct {
-	ServerURL        string                  `json:"server_url,omitempty"`
+	RedirectURL      string                 `json:"redirect_url,omitempty"`
+	Discovery        *DiscoveryState        `json:"discovery,omitempty"`
+	Client           *ClientState           `json:"client,omitempty"`
+	Authorization    *AuthorizationState    `json:"authorization,omitempty"`
+	CurrentToken     *TokenState            `json:"current_token,omitempty"`
+	PreviousTokens   []TokenState           `json:"previous_tokens,omitempty"`
+	Calls            []CallRecord           `json:"calls,omitempty"`
+	RotationAttempts []RotationAttempt      `json:"rotation_attempts,omitempty"`
+	OldRefreshChecks []OldRefreshTokenCheck `json:"old_refresh_checks,omitempty"`
+}
+
+type legacyState struct {
 	RedirectURL      string                  `json:"redirect_url,omitempty"`
+	Discovery        *DiscoveryState         `json:"discovery,omitempty"`
+	ServerURL        string                  `json:"server_url,omitempty"`
 	Protected        *ProtectedResourceState `json:"protected_resource,omitempty"`
 	AuthServer       *oauthex.AuthServerMeta `json:"auth_server,omitempty"`
 	Client           *ClientState            `json:"client,omitempty"`
 	Authorization    *AuthorizationState     `json:"authorization,omitempty"`
+	CurrentToken     *TokenState             `json:"current_token,omitempty"`
 	Token            *TokenState             `json:"token,omitempty"`
+	PreviousTokens   []TokenState            `json:"previous_tokens,omitempty"`
 	TokenHistory     []TokenState            `json:"token_history,omitempty"`
 	Calls            []CallRecord            `json:"calls,omitempty"`
 	RotationAttempts []RotationAttempt       `json:"rotation_attempts,omitempty"`
 	OldRefreshChecks []OldRefreshTokenCheck  `json:"old_refresh_checks,omitempty"`
+}
+
+func (s *State) UnmarshalJSON(data []byte) error {
+	var legacy legacyState
+	if err := json.Unmarshal(data, &legacy); err != nil {
+		return err
+	}
+	s.RedirectURL = legacy.RedirectURL
+	s.Discovery = legacy.Discovery
+	if s.Discovery == nil && (legacy.ServerURL != "" || legacy.Protected != nil || legacy.AuthServer != nil) {
+		s.Discovery = &DiscoveryState{
+			ServerURL:  legacy.ServerURL,
+			Protected:  legacy.Protected,
+			AuthServer: legacy.AuthServer,
+		}
+	}
+	s.Client = legacy.Client
+	s.Authorization = legacy.Authorization
+	s.CurrentToken = legacy.CurrentToken
+	if s.CurrentToken == nil {
+		s.CurrentToken = legacy.Token
+	}
+	s.PreviousTokens = legacy.PreviousTokens
+	if len(s.PreviousTokens) == 0 {
+		s.PreviousTokens = legacy.TokenHistory
+	}
+	s.Calls = legacy.Calls
+	s.RotationAttempts = legacy.RotationAttempts
+	s.OldRefreshChecks = legacy.OldRefreshChecks
+	return nil
+}
+
+type DiscoveryState struct {
+	ServerURL  string                  `json:"server_url,omitempty"`
+	Protected  *ProtectedResourceState `json:"protected_resource,omitempty"`
+	AuthServer *oauthex.AuthServerMeta `json:"auth_server,omitempty"`
 }
 
 type ProtectedResourceState struct {
@@ -127,14 +178,14 @@ func Save(path string, st *State) error {
 }
 
 func (s *State) RequireServer() error {
-	if s.ServerURL == "" {
+	if s.Discovery == nil || s.Discovery.ServerURL == "" {
 		return errors.New("server URL is missing; run discover first or pass --server")
 	}
 	return nil
 }
 
 func (s *State) RequireAuthServer() error {
-	if s.AuthServer == nil {
+	if s.Discovery == nil || s.Discovery.AuthServer == nil {
 		return errors.New("authorization server metadata is missing; run discover first")
 	}
 	return nil
@@ -148,7 +199,7 @@ func (s *State) RequireClient() error {
 }
 
 func (s *State) RequireToken() error {
-	if s.Token == nil || s.Token.AccessToken == "" {
+	if s.CurrentToken == nil || s.CurrentToken.AccessToken == "" {
 		return errors.New("access token is missing; run authorize or token first")
 	}
 	return nil
@@ -158,10 +209,10 @@ func SetToken(st *State, tok TokenState) {
 	tok.ReceivedAt = time.Now().UTC()
 	tok.AccessFingerprint = Fingerprint(tok.AccessToken)
 	tok.RefreshFingerprint = Fingerprint(tok.RefreshToken)
-	if st.Token != nil {
-		st.TokenHistory = append(st.TokenHistory, *st.Token)
+	if st.CurrentToken != nil {
+		st.PreviousTokens = append(st.PreviousTokens, *st.CurrentToken)
 	}
-	st.Token = &tok
+	st.CurrentToken = &tok
 }
 
 func Fingerprint(secret string) string {
