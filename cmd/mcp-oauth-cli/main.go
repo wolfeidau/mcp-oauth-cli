@@ -144,7 +144,8 @@ func (c *AuthorizeCmd) Run(cli *CLI, rt *Runtime) error {
 	defer func() {
 		_ = session.Close()
 	}()
-	if _, err := session.ListTools(context.Background(), nil); err != nil {
+	tools, err := mcptest.ListTools(context.Background(), session)
+	if err != nil {
 		return err
 	}
 	tok, err := oauthflow.TokenFromSource(context.Background(), handler)
@@ -152,6 +153,7 @@ func (c *AuthorizeCmd) Run(cli *CLI, rt *Runtime) error {
 		return err
 	}
 	state.SetToken(st, *tok)
+	state.SetTools(st, tools)
 	if err := state.Save(cli.State, st); err != nil {
 		return err
 	}

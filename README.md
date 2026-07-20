@@ -144,7 +144,7 @@ Start the Authorization Code + PKCE flow:
 mcp-oauth-cli authorize
 ```
 
-By default, this listens on `localhost:3142`, prints the authorization URL, waits for the callback, connects to the MCP server, calls `tools/list`, and saves the resulting token state.
+By default, this listens on `localhost:3142`, prints the authorization URL, waits for the callback, connects to the MCP server, calls `tools/list`, and saves the resulting token state and tool definitions.
 
 Open the browser automatically:
 
@@ -221,6 +221,7 @@ mcp-oauth-cli call resources/list
 ```
 
 Each call is appended to the state bundle with success/failure details.
+Successful `tools/list` calls also replace the saved `tools` definitions and update `tools_listed_at` in the state bundle.
 
 ### 6. Test Token Rotation
 
@@ -367,4 +368,3 @@ CI runs tests and `golangci-lint` on pushes and pull requests.
 This first version targets Streamable HTTP MCP servers. It focuses on Authorization Code + PKCE, dynamic or pre-registered clients, saved token inspection, refresh attempts, and MCP calls that validate whether the current token still works.
 
 If an authorization server issues long-lived access tokens and does not issue refresh tokens, the tool can still authenticate and call the MCP server, but it cannot prove token rotation without server-side support for refresh or intentionally short token lifetimes.
-

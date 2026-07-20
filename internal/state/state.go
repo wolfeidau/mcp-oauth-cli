@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
 )
 
@@ -22,6 +23,8 @@ type State struct {
 	Authorization    *AuthorizationState    `json:"authorization,omitempty"`
 	CurrentToken     *TokenState            `json:"current_token,omitempty"`
 	PreviousTokens   []TokenState           `json:"previous_tokens,omitempty"`
+	Tools            []*mcp.Tool            `json:"tools,omitempty"`
+	ToolsListedAt    time.Time              `json:"tools_listed_at,omitempty"`
 	Calls            []CallRecord           `json:"calls,omitempty"`
 	RotationAttempts []RotationAttempt      `json:"rotation_attempts,omitempty"`
 	OldRefreshChecks []OldRefreshTokenCheck `json:"old_refresh_checks,omitempty"`
@@ -39,6 +42,8 @@ type legacyState struct {
 	Token            *TokenState             `json:"token,omitempty"`
 	PreviousTokens   []TokenState            `json:"previous_tokens,omitempty"`
 	TokenHistory     []TokenState            `json:"token_history,omitempty"`
+	Tools            []*mcp.Tool             `json:"tools,omitempty"`
+	ToolsListedAt    time.Time               `json:"tools_listed_at,omitempty"`
 	Calls            []CallRecord            `json:"calls,omitempty"`
 	RotationAttempts []RotationAttempt       `json:"rotation_attempts,omitempty"`
 	OldRefreshChecks []OldRefreshTokenCheck  `json:"old_refresh_checks,omitempty"`
@@ -68,6 +73,8 @@ func (s *State) UnmarshalJSON(data []byte) error {
 	if len(s.PreviousTokens) == 0 {
 		s.PreviousTokens = legacy.TokenHistory
 	}
+	s.Tools = legacy.Tools
+	s.ToolsListedAt = legacy.ToolsListedAt
 	s.Calls = legacy.Calls
 	s.RotationAttempts = legacy.RotationAttempts
 	s.OldRefreshChecks = legacy.OldRefreshChecks
@@ -213,6 +220,11 @@ func SetToken(st *State, tok TokenState) {
 		st.PreviousTokens = append(st.PreviousTokens, *st.CurrentToken)
 	}
 	st.CurrentToken = &tok
+}
+
+func SetTools(st *State, tools []*mcp.Tool) {
+	st.Tools = tools
+	st.ToolsListedAt = time.Now().UTC()
 }
 
 func Fingerprint(secret string) string {

@@ -46,6 +46,7 @@ func IsSavedTokenRejected(err error) bool {
 type CallResult struct {
 	Method  string
 	Summary string
+	Tools   []*mcp.Tool
 }
 
 func ConnectWithHandler(ctx context.Context, serverURL string, handler auth.OAuthHandler, httpClient *http.Client, version string, logger *slog.Logger) (*mcp.ClientSession, error) {
@@ -85,11 +86,11 @@ func Call(ctx context.Context, st *state.State, method string, httpClient *http.
 		}
 		return &CallResult{Method: method, Summary: "ping ok"}, nil
 	case "tools/list":
-		res, err := session.ListTools(ctx, nil)
+		tools, err := ListTools(ctx, session)
 		if err != nil {
 			return nil, err
 		}
-		return &CallResult{Method: method, Summary: fmt.Sprintf("%d tools", len(res.Tools))}, nil
+		return &CallResult{Method: method, Summary: fmt.Sprintf("%d tools", len(tools)), Tools: tools}, nil
 	case "resources/list":
 		res, err := session.ListResources(ctx, nil)
 		if err != nil {
@@ -107,6 +108,17 @@ func Call(ctx context.Context, st *state.State, method string, httpClient *http.
 	}
 }
 
+func ListTools(ctx context.Context, session *mcp.ClientSession) ([]*mcp.Tool, error) {
+	var tools []*mcp.Tool
+	for tool, err := range session.Tools(ctx, nil) {
+		if err != nil {
+			return nil, err
+		}
+		tools = append(tools, tool)
+	}
+	return tools, nil
+}
+
 func AppendCall(st *state.State, method string, res *CallResult, err error) {
 	rec := state.CallRecord{Method: method, CreatedAt: time.Now().UTC()}
 	if err != nil {
@@ -114,6 +126,9 @@ func AppendCall(st *state.State, method string, res *CallResult, err error) {
 	} else {
 		rec.OK = true
 		rec.Summary = res.Summary
+		if method == "tools/list" {
+			state.SetTools(st, res.Tools)
+		}
 	}
 	st.Calls = append(st.Calls, rec)
 }
