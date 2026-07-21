@@ -2,7 +2,10 @@ package state
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"testing"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func TestFingerprint(t *testing.T) {
@@ -103,5 +106,44 @@ func TestStateSavesClearJSONKeys(t *testing.T) {
 		if _, ok := topLevel[legacy]; ok {
 			t.Fatalf("saved JSON contains top-level legacy key %s: %s", legacy, string(data))
 		}
+	}
+}
+
+func TestSetToolsPersistsDefinitions(t *testing.T) {
+	st := &State{}
+	SetTools(st, []*mcp.Tool{{
+		Name:        "weather",
+		Description: "Get the weather for a location.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"location": map[string]any{"type": "string"},
+			},
+		},
+	}})
+
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := Save(path, st); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.Tools) != 1 {
+		t.Fatalf("Tools length = %d, want 1", len(loaded.Tools))
+	}
+	if loaded.Tools[0].Name != "weather" {
+		t.Fatalf("tool name = %q, want %q", loaded.Tools[0].Name, "weather")
+	}
+	if loaded.ToolsListedAt.IsZero() {
+		t.Fatal("ToolsListedAt was not populated")
+	}
+	schema, err := json.Marshal(loaded.Tools[0].InputSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(schema) != `{"properties":{"location":{"type":"string"}},"type":"object"}` {
+		t.Fatalf("input schema = %s", schema)
 	}
 }
