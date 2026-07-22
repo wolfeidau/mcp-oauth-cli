@@ -17,36 +17,40 @@ import (
 const DefaultPath = ".mcp-oauth-cli/state.json"
 
 type State struct {
-	RedirectURL      string                 `json:"redirect_url,omitempty"`
-	Discovery        *DiscoveryState        `json:"discovery,omitempty"`
-	Client           *ClientState           `json:"client,omitempty"`
-	Authorization    *AuthorizationState    `json:"authorization,omitempty"`
-	CurrentToken     *TokenState            `json:"current_token,omitempty"`
-	PreviousTokens   []TokenState           `json:"previous_tokens,omitempty"`
-	Tools            []*mcp.Tool            `json:"tools,omitempty"`
-	ToolsListedAt    time.Time              `json:"tools_listed_at,omitempty"`
-	Calls            []CallRecord           `json:"calls,omitempty"`
-	RotationAttempts []RotationAttempt      `json:"rotation_attempts,omitempty"`
-	OldRefreshChecks []OldRefreshTokenCheck `json:"old_refresh_checks,omitempty"`
+	RedirectURL          string                 `json:"redirect_url,omitempty"`
+	Discovery            *DiscoveryState        `json:"discovery,omitempty"`
+	Client               *ClientState           `json:"client,omitempty"`
+	Authorization        *AuthorizationState    `json:"authorization,omitempty"`
+	CurrentToken         *TokenState            `json:"current_token,omitempty"`
+	PreviousTokens       []TokenState           `json:"previous_tokens,omitempty"`
+	Tools                []*mcp.Tool            `json:"tools,omitempty"`
+	ToolsListedAt        time.Time              `json:"tools_listed_at,omitempty"`
+	ServerInstructions   string                 `json:"server_instructions,omitempty"`
+	ServerInstructionsAt time.Time              `json:"server_instructions_at,omitempty"`
+	Calls                []CallRecord           `json:"calls,omitempty"`
+	RotationAttempts     []RotationAttempt      `json:"rotation_attempts,omitempty"`
+	OldRefreshChecks     []OldRefreshTokenCheck `json:"old_refresh_checks,omitempty"`
 }
 
 type legacyState struct {
-	RedirectURL      string                  `json:"redirect_url,omitempty"`
-	Discovery        *DiscoveryState         `json:"discovery,omitempty"`
-	ServerURL        string                  `json:"server_url,omitempty"`
-	Protected        *ProtectedResourceState `json:"protected_resource,omitempty"`
-	AuthServer       *oauthex.AuthServerMeta `json:"auth_server,omitempty"`
-	Client           *ClientState            `json:"client,omitempty"`
-	Authorization    *AuthorizationState     `json:"authorization,omitempty"`
-	CurrentToken     *TokenState             `json:"current_token,omitempty"`
-	Token            *TokenState             `json:"token,omitempty"`
-	PreviousTokens   []TokenState            `json:"previous_tokens,omitempty"`
-	TokenHistory     []TokenState            `json:"token_history,omitempty"`
-	Tools            []*mcp.Tool             `json:"tools,omitempty"`
-	ToolsListedAt    time.Time               `json:"tools_listed_at,omitempty"`
-	Calls            []CallRecord            `json:"calls,omitempty"`
-	RotationAttempts []RotationAttempt       `json:"rotation_attempts,omitempty"`
-	OldRefreshChecks []OldRefreshTokenCheck  `json:"old_refresh_checks,omitempty"`
+	RedirectURL          string                  `json:"redirect_url,omitempty"`
+	Discovery            *DiscoveryState         `json:"discovery,omitempty"`
+	ServerURL            string                  `json:"server_url,omitempty"`
+	Protected            *ProtectedResourceState `json:"protected_resource,omitempty"`
+	AuthServer           *oauthex.AuthServerMeta `json:"auth_server,omitempty"`
+	Client               *ClientState            `json:"client,omitempty"`
+	Authorization        *AuthorizationState     `json:"authorization,omitempty"`
+	CurrentToken         *TokenState             `json:"current_token,omitempty"`
+	Token                *TokenState             `json:"token,omitempty"`
+	PreviousTokens       []TokenState            `json:"previous_tokens,omitempty"`
+	TokenHistory         []TokenState            `json:"token_history,omitempty"`
+	Tools                []*mcp.Tool             `json:"tools,omitempty"`
+	ToolsListedAt        time.Time               `json:"tools_listed_at,omitempty"`
+	ServerInstructions   string                  `json:"server_instructions,omitempty"`
+	ServerInstructionsAt time.Time               `json:"server_instructions_at,omitempty"`
+	Calls                []CallRecord            `json:"calls,omitempty"`
+	RotationAttempts     []RotationAttempt       `json:"rotation_attempts,omitempty"`
+	OldRefreshChecks     []OldRefreshTokenCheck  `json:"old_refresh_checks,omitempty"`
 }
 
 func (s *State) UnmarshalJSON(data []byte) error {
@@ -75,6 +79,8 @@ func (s *State) UnmarshalJSON(data []byte) error {
 	}
 	s.Tools = legacy.Tools
 	s.ToolsListedAt = legacy.ToolsListedAt
+	s.ServerInstructions = legacy.ServerInstructions
+	s.ServerInstructionsAt = legacy.ServerInstructionsAt
 	s.Calls = legacy.Calls
 	s.RotationAttempts = legacy.RotationAttempts
 	s.OldRefreshChecks = legacy.OldRefreshChecks
@@ -225,6 +231,11 @@ func SetToken(st *State, tok TokenState) {
 func SetTools(st *State, tools []*mcp.Tool) {
 	st.Tools = tools
 	st.ToolsListedAt = time.Now().UTC()
+}
+
+func SetServerInstructions(st *State, instructions string) {
+	st.ServerInstructions = instructions
+	st.ServerInstructionsAt = time.Now().UTC()
 }
 
 func Fingerprint(secret string) string {

@@ -44,9 +44,10 @@ func IsSavedTokenRejected(err error) bool {
 }
 
 type CallResult struct {
-	Method  string
-	Summary string
-	Tools   []*mcp.Tool
+	Method       string
+	Summary      string
+	Tools        []*mcp.Tool
+	Instructions string
 }
 
 func ConnectWithHandler(ctx context.Context, serverURL string, handler auth.OAuthHandler, httpClient *http.Client, version string, logger *slog.Logger) (*mcp.ClientSession, error) {
@@ -79,6 +80,16 @@ func Call(ctx context.Context, st *state.State, method string, httpClient *http.
 	defer func() {
 		_ = session.Close()
 	}()
+	instructions := ServerInstructions(session)
+	res, err := call(ctx, session, method)
+	if err != nil {
+		return nil, err
+	}
+	res.Instructions = instructions
+	return res, nil
+}
+
+func call(ctx context.Context, session *mcp.ClientSession, method string) (*CallResult, error) {
 	switch method {
 	case "ping":
 		if err := session.Ping(ctx, nil); err != nil {
@@ -108,6 +119,14 @@ func Call(ctx context.Context, st *state.State, method string, httpClient *http.
 	}
 }
 
+func ServerInstructions(session *mcp.ClientSession) string {
+	res := session.InitializeResult()
+	if res == nil {
+		return ""
+	}
+	return res.Instructions
+}
+
 func ListTools(ctx context.Context, session *mcp.ClientSession) ([]*mcp.Tool, error) {
 	var tools []*mcp.Tool
 	for tool, err := range session.Tools(ctx, nil) {
@@ -128,6 +147,9 @@ func AppendCall(st *state.State, method string, res *CallResult, err error) {
 		rec.Summary = res.Summary
 		if method == "tools/list" {
 			state.SetTools(st, res.Tools)
+		}
+		if res.Instructions != "" {
+			state.SetServerInstructions(st, res.Instructions)
 		}
 	}
 	st.Calls = append(st.Calls, rec)
