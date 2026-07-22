@@ -147,3 +147,23 @@ func TestSetToolsPersistsDefinitions(t *testing.T) {
 		t.Fatalf("input schema = %s", schema)
 	}
 }
+
+func TestSetServerInstructionsPersistsText(t *testing.T) {
+	st := &State{}
+	SetServerInstructions(st, "Call the weather tool before answering forecast questions.")
+
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := Save(path, st); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.ServerInstructions != "Call the weather tool before answering forecast questions." {
+		t.Fatalf("ServerInstructions = %q", loaded.ServerInstructions)
+	}
+	if loaded.ServerInstructionsAt.IsZero() {
+		t.Fatal("ServerInstructionsAt was not populated")
+	}
+}

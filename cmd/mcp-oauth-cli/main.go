@@ -148,12 +148,16 @@ func (c *AuthorizeCmd) Run(cli *CLI, rt *Runtime) error {
 	if err != nil {
 		return err
 	}
+	instructions := mcptest.ServerInstructions(session)
 	tok, err := oauthflow.TokenFromSource(context.Background(), handler)
 	if err != nil {
 		return err
 	}
 	state.SetToken(st, *tok)
 	state.SetTools(st, tools)
+	if instructions != "" {
+		state.SetServerInstructions(st, instructions)
+	}
 	if err := state.Save(cli.State, st); err != nil {
 		return err
 	}

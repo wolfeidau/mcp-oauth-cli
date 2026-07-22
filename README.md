@@ -144,7 +144,7 @@ Start the Authorization Code + PKCE flow:
 mcp-oauth-cli authorize
 ```
 
-By default, this listens on `localhost:3142`, prints the authorization URL, waits for the callback, connects to the MCP server, calls `tools/list`, and saves the resulting token state and tool definitions.
+By default, this listens on `localhost:3142`, prints the authorization URL, waits for the callback, connects to the MCP server, calls `tools/list`, and saves the resulting token state, tool definitions, and server instructions.
 
 Open the browser automatically:
 
@@ -222,6 +222,7 @@ mcp-oauth-cli call resources/list
 
 Each call is appended to the state bundle with success/failure details.
 Successful `tools/list` calls also replace the saved `tools` definitions and update `tools_listed_at` in the state bundle.
+Every successful call also connects to the server and, if it advertises `instructions` during initialization, saves them as `server_instructions` and updates `server_instructions_at`.
 
 ### 6. Test Token Rotation
 
