@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -106,6 +107,16 @@ func TestTokenNeedsRefresh(t *testing.T) {
 			name: "missing refresh token",
 			tok:  &state.TokenState{Expiry: now.Add(-time.Minute)},
 			want: false,
+		},
+		{
+			name: "nil token",
+			tok:  nil,
+			want: false,
+		},
+		{
+			name: "exact skew boundary",
+			tok:  &state.TokenState{RefreshToken: "refresh", Expiry: now.Add(time.Minute)},
+			want: true,
 		},
 		{
 			name: "missing expiry",
@@ -328,5 +339,249 @@ func TestCallCmdSavesProactivelyRotatedTokenWhenRetryRefreshFails(t *testing.T) 
 	}
 	if loaded.CurrentToken == nil || loaded.CurrentToken.RefreshToken != "rotated-refresh" {
 		t.Fatalf("proactively rotated refresh token was lost: %#v", loaded.CurrentToken)
+	}
+}
+
+func TestTransportInvariants(t *testing.T) {
+	var gotUA string
+	base := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			gotUA = req.Header.Get("User-Agent")
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))}, nil
+		}),
+	}
+	client := clientWithUserAgent(base, "mcp-oauth-cli/1.0.0")
+	req, err := http.NewRequest(http.MethodGet, "https://example.com", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if gotUA != "mcp-oauth-cli/1.0.0" {
+		t.Fatalf("got User-Agent = %q", gotUA)
+	}
+	if req.Header.Get("User-Agent") != "" {
+		t.Fatalf("caller request header was mutated: %q", req.Header.Get("User-Agent"))
+	}
+
+	gotUA = ""
+	noopClient := clientWithUserAgent(base, "")
+	resp, err = noopClient.Get("https://example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if gotUA != "" {
+		t.Fatalf("empty userAgent set header: %q", gotUA)
+	}
+
+	origTransport := http.DefaultClient.Transport
+	wrappedDefault := clientWithUserAgent(nil, "mcp-oauth-cli/1.0.0")
+	if wrappedDefault == http.DefaultClient || http.DefaultClient.Transport != origTransport {
+		t.Fatal("clientWithUserAgent(nil, ...) mutated http.DefaultClient")
+	}
+}
+
+func TestDiscoverAndRegisterCommands(t *testing.T) {
+	dir := t.TempDir()
+	outState := filepath.Join(dir, "custom.json")
+
+	httpClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.String() {
+			case "https://mcp.example.com/.well-known/oauth-protected-resource/mcp":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"resource":"https://mcp.example.com/mcp","authorization_servers":["https://auth.example.com"]}`)),
+				}, nil
+			case "https://auth.example.com/.well-known/oauth-authorization-server":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"issuer":"https://auth.example.com","authorization_endpoint":"https://auth.example.com/authorize","token_endpoint":"https://auth.example.com/token","registration_endpoint":"https://auth.example.com/register","code_challenge_methods_supported":["S256"]}`)),
+				}, nil
+			default:
+				return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("not found"))}, nil
+			}
+		}),
+	}
+
+	var out bytes.Buffer
+	rt := &Runtime{
+		Stdout: &out,
+		Stderr: io.Discard,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Client: httpClient,
+	}
+	cli := &CLI{State: filepath.Join(dir, "default.json"), Format: "json"}
+
+	if err := (&DiscoverCmd{Server: "https://mcp.example.com/mcp", Out: outState}).Run(context.Background(), cli, rt); err != nil {
+		t.Fatal(err)
+	}
+	var discoverOut map[string]any
+	if err := json.Unmarshal(out.Bytes(), &discoverOut); err != nil {
+		t.Fatal(err)
+	}
+	if discoverOut["state"] != outState || discoverOut["pkce_s256"] != true {
+		t.Fatalf("unexpected discover output: %#v", discoverOut)
+	}
+
+	out.Reset()
+	cli.State = outState
+	cli.Format = "text"
+	if err := (&RegisterCmd{
+		ClientID:                "my-client",
+		ClientSecret:            "my-secret",
+		TokenEndpointAuthMethod: "client_secret_basic",
+	}).Run(context.Background(), cli, rt); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "client_id: my-client\n") || !strings.Contains(out.String(), "has_client_secret: true\n") {
+		t.Fatalf("unexpected register text output:\n%s", out.String())
+	}
+}
+
+func TestTokenAndShowJSONCommands(t *testing.T) {
+	stateFile := filepath.Join(t.TempDir(), "state.json")
+	st := &state.State{
+		Discovery: &state.DiscoveryState{
+			ServerURL: "https://mcp.example.com/mcp",
+			AuthServer: &oauthex.AuthServerMeta{
+				Issuer:        "https://auth.example.com",
+				TokenEndpoint: "https://auth.example.com/token",
+			},
+		},
+		Client: &state.ClientState{ClientID: "c1", ClientSecret: "c-secret", TokenEndpointAuthMethod: "client_secret_post"},
+	}
+	state.SetToken(st, state.TokenState{AccessToken: "access-1", RefreshToken: "refresh-1", TokenType: "Bearer"})
+	if err := state.Save(stateFile, st); err != nil {
+		t.Fatal(err)
+	}
+
+	httpClient := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"access_token":"access-2","refresh_token":"refresh-2","token_type":"Bearer"}`)),
+			}, nil
+		}),
+	}
+	var out bytes.Buffer
+	rt := &Runtime{Stdout: &out, Stderr: io.Discard, Logger: newLogger(io.Discard, "debug", "json"), Client: httpClient}
+	cli := &CLI{State: stateFile, Format: "json"}
+
+	if err := (&TokenCmd{Refresh: true, Export: true}).Run(context.Background(), cli, rt); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "access-2") || strings.Contains(out.String(), "refresh-2") || strings.Contains(out.String(), `"scope"`) || strings.Contains(out.String(), `"raw"`) {
+		t.Fatalf("redacted token JSON leaked secret or non-omitted fields:\n%s", out.String())
+	}
+
+	out.Reset()
+	if err := (&ShowCmd{DumpSensitive: false}).Run(cli, rt); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "c-secret") || strings.Contains(out.String(), "access-2") || strings.Contains(out.String(), "access-1") {
+		t.Fatalf("redacted show JSON leaked secrets:\n%s", out.String())
+	}
+
+	out.Reset()
+	if err := (&ShowCmd{DumpSensitive: true}).Run(cli, rt); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "c-secret") || !strings.Contains(out.String(), "access-2") {
+		t.Fatalf("dump-sensitive show JSON missing secrets:\n%s", out.String())
+	}
+}
+
+func TestRotateAndCheckOldRefreshTokensCommands(t *testing.T) {
+	stateFile := filepath.Join(t.TempDir(), "state.json")
+	st := &state.State{
+		Discovery: &state.DiscoveryState{
+			ServerURL: "https://mcp.example.com/mcp",
+			AuthServer: &oauthex.AuthServerMeta{
+				Issuer:        "https://auth.example.com",
+				TokenEndpoint: "https://auth.example.com/token",
+			},
+		},
+		Client: &state.ClientState{ClientID: "c1", TokenEndpointAuthMethod: "none"},
+	}
+	state.SetToken(st, state.TokenState{AccessToken: "a1", RefreshToken: "r-old-1"})
+	state.SetToken(st, state.TokenState{AccessToken: "a2", RefreshToken: ""})
+	state.SetToken(st, state.TokenState{AccessToken: "a3", RefreshToken: "r-old-2"})
+	state.SetToken(st, state.TokenState{AccessToken: "a4", RefreshToken: "r-current"})
+	if err := state.Save(stateFile, st); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := (&RotateCmd{Iterations: 0}).Run(context.Background(), &CLI{State: stateFile}, &Runtime{Stdout: io.Discard}); err == nil {
+		t.Fatal("expected error for iterations < 1")
+	}
+
+	httpClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			bodyBytes, _ := io.ReadAll(req.Body)
+			body := string(bodyBytes)
+			if strings.Contains(body, "refresh_token=r-old-1") {
+				return &http.Response{
+					StatusCode: http.StatusBadRequest,
+					Body:       io.NopCloser(strings.NewReader(`{"error":"invalid_grant"}`)),
+				}, nil
+			}
+			if strings.Contains(body, "refresh_token=r-current") {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"access_token":"a5","refresh_token":"r-rotated"}`)),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"access_token":"a-reused","refresh_token":"r-old-2"}`)),
+			}, nil
+		}),
+	}
+
+	var out bytes.Buffer
+	rt := &Runtime{Stdout: &out, Stderr: io.Discard, Logger: newLogger(io.Discard, "warn", "text"), Client: httpClient}
+	err := (&CheckOldRefreshTokensCmd{Limit: 2, IncludeCurrent: true}).Run(context.Background(), &CLI{State: stateFile, Format: "json"}, rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var checks []state.OldRefreshTokenCheck
+	if err := json.Unmarshal(out.Bytes(), &checks); err != nil {
+		t.Fatal(err)
+	}
+	if len(checks) != 3 {
+		t.Fatalf("checks length = %d, want 3 (skipped empty refresh token)", len(checks))
+	}
+	if checks[0].Usable || checks[0].HistoryIndex != 0 {
+		t.Fatalf("unexpected check[0]: %#v", checks[0])
+	}
+	if !checks[1].Usable || !checks[1].RefreshTokenReused || checks[1].HistoryIndex != 2 {
+		t.Fatalf("unexpected check[1]: %#v", checks[1])
+	}
+	if !checks[2].Usable || !checks[2].RefreshTokenRotated || checks[2].HistoryIndex != -1 {
+		t.Fatalf("unexpected check[2]: %#v", checks[2])
+	}
+
+	// Empty history without --include-current must fail.
+	emptyFile := filepath.Join(t.TempDir(), "empty.json")
+	if err := (&CheckOldRefreshTokensCmd{}).Run(context.Background(), &CLI{State: emptyFile}, rt); err == nil {
+		t.Fatal("expected error with no historical tokens")
+	}
+}
+
+func TestNewLoggerLevelsAndFormats(t *testing.T) {
+	for _, level := range []string{"debug", "info", "warn", "error", "unknown"} {
+		for _, format := range []string{"text", "json"} {
+			if logger := newLogger(io.Discard, level, format); logger == nil {
+				t.Fatalf("newLogger(%q, %q) returned nil", level, format)
+			}
+		}
 	}
 }
