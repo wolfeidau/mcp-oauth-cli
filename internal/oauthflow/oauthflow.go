@@ -27,8 +27,8 @@ import (
 
 const (
 	defaultHTTPTimeout    = 30 * time.Second
-	maxTokenResponseBytes = 1 << 20
-	maxErrorBodyBytes     = 1024
+	maxTokenResponseBytes = 1 << 20 // 1 MiB, matching golang.org/x/oauth2
+	maxErrorBodyBytes     = 1024    // 1 KiB cap for persisted error bodies
 )
 
 type DiscoverResult struct {
