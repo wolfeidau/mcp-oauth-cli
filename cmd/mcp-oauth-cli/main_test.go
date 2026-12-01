@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alecthomas/kong"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
 
 	"github.com/wolfeidau/mcp-oauth-cli/internal/mcptest"
@@ -153,7 +152,7 @@ func TestRedactedStateRedactsAllSecretsAndPreservesHistory(t *testing.T) {
 		},
 	}
 
-	got := redactedState(st)
+	got := state.RedactState(st)
 	if got.Client.ClientSecret != state.Redacted("top-secret") {
 		t.Fatalf("Client.ClientSecret = %q", got.Client.ClientSecret)
 	}
@@ -232,7 +231,7 @@ func TestCheckOldRefreshTokensRejectsNegativeLimit(t *testing.T) {
 
 func TestKongContextBindingInvokesCommand(t *testing.T) {
 	var cli CLI
-	parser, err := kong.New(&cli, kong.Bind(&cli))
+	parser, err := newParser(&cli)
 	if err != nil {
 		t.Fatal(err)
 	}

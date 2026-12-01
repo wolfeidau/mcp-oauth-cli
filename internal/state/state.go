@@ -219,6 +219,76 @@ func SetServerInstructions(st *State, instructions string) {
 	st.ServerInstructionsAt = time.Now().UTC()
 }
 
+func (t *TokenState) EffectiveAccessFingerprint() string {
+	if t == nil {
+		return ""
+	}
+	if t.AccessFingerprint != "" {
+		return t.AccessFingerprint
+	}
+	return Fingerprint(t.AccessToken)
+}
+
+func (t *TokenState) EffectiveRefreshFingerprint() string {
+	if t == nil {
+		return ""
+	}
+	if t.RefreshFingerprint != "" {
+		return t.RefreshFingerprint
+	}
+	return Fingerprint(t.RefreshToken)
+}
+
+func RedactToken(tok *TokenState) *TokenState {
+	if tok == nil {
+		return nil
+	}
+	cp := *tok
+	cp.AccessToken = Redacted(cp.AccessToken)
+	cp.RefreshToken = Redacted(cp.RefreshToken)
+	cp.Raw = nil
+	return &cp
+}
+
+func RedactState(st *State) *State {
+	if st == nil {
+		return nil
+	}
+	cp := *st
+	if st.Client != nil {
+		client := *st.Client
+		if client.ClientSecret != "" {
+			client.ClientSecret = Redacted(client.ClientSecret)
+		}
+		if client.Registration != nil {
+			reg := *client.Registration
+			if reg.ClientSecret != "" {
+				reg.ClientSecret = Redacted(reg.ClientSecret)
+			}
+			client.Registration = &reg
+		}
+		cp.Client = &client
+	}
+	if st.Authorization != nil {
+		authz := *st.Authorization
+		if authz.Code != "" {
+			authz.Code = Redacted(authz.Code)
+		}
+		cp.Authorization = &authz
+	}
+	if st.CurrentToken != nil {
+		cp.CurrentToken = RedactToken(st.CurrentToken)
+	}
+	if len(st.PreviousTokens) > 0 {
+		prev := make([]TokenState, len(st.PreviousTokens))
+		for i := range st.PreviousTokens {
+			prev[i] = *RedactToken(&st.PreviousTokens[i])
+		}
+		cp.PreviousTokens = prev
+	}
+	return &cp
+}
+
 func Fingerprint(secret string) string {
 	if secret == "" {
 		return ""
