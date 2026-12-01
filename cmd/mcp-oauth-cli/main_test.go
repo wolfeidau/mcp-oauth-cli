@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alecthomas/kong"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
 
 	"github.com/wolfeidau/mcp-oauth-cli/internal/mcptest"
@@ -223,9 +224,31 @@ func TestWriteOutputDeterministicOrder(t *testing.T) {
 
 func TestCheckOldRefreshTokensRejectsNegativeLimit(t *testing.T) {
 	cli := &CLI{State: filepath.Join(t.TempDir(), "state.json")}
-	err := (&CheckOldRefreshTokensCmd{Limit: -1}).Run(cli, &Runtime{Stdout: io.Discard})
+	err := (&CheckOldRefreshTokensCmd{Limit: -1}).Run(context.Background(), cli, &Runtime{Stdout: io.Discard})
 	if err == nil {
 		t.Fatal("expected error for negative limit")
+	}
+}
+
+func TestKongContextBindingInvokesCommand(t *testing.T) {
+	var cli CLI
+	parser, err := kong.New(&cli, kong.Bind(&cli))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateFile := filepath.Join(t.TempDir(), "state.json")
+	kctx, err := parser.Parse([]string{"--state", stateFile, "token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kctx.BindTo(context.Background(), (*context.Context)(nil))
+
+	var out bytes.Buffer
+	if err := kctx.Run(&Runtime{Stdout: &out}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "No token saved.") {
+		t.Fatalf("unexpected token output: %q", out.String())
 	}
 }
 
@@ -286,14 +309,13 @@ func TestCallCmdSavesProactivelyRotatedTokenWhenRetryRefreshFails(t *testing.T) 
 	}
 
 	rt := &Runtime{
-		Ctx:     context.Background(),
 		Stdout:  io.Discard,
 		Stderr:  io.Discard,
 		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Client:  client,
 		Version: "test",
 	}
-	err := (&CallCmd{Method: "ping"}).Run(&CLI{State: stateFile, Format: "text"}, rt)
+	err := (&CallCmd{Method: "ping"}).Run(context.Background(), &CLI{State: stateFile, Format: "text"}, rt)
 	if err == nil {
 		t.Fatal("expected error when retry refresh fails")
 	}

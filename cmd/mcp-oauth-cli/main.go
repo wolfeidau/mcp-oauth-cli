@@ -45,19 +45,11 @@ type CLI struct {
 }
 
 type Runtime struct {
-	Ctx     context.Context
 	Stdout  io.Writer
 	Stderr  io.Writer
 	Logger  *slog.Logger
 	Client  *http.Client
 	Version string
-}
-
-func (rt *Runtime) context() context.Context {
-	if rt != nil && rt.Ctx != nil {
-		return rt.Ctx
-	}
-	return context.Background()
 }
 
 func (rt *Runtime) stderr() io.Writer {
@@ -72,13 +64,13 @@ type DiscoverCmd struct {
 	Out    string `type:"path" help:"Write state to this path instead of --state."`
 }
 
-func (c *DiscoverCmd) Run(cli *CLI, rt *Runtime) error {
+func (c *DiscoverCmd) Run(ctx context.Context, cli *CLI, rt *Runtime) error {
 	path := statePath(cli, c.Out)
 	st, err := state.Load(path)
 	if err != nil {
 		return err
 	}
-	res, err := oauthflow.Discover(rt.context(), c.Server, rt.Client)
+	res, err := oauthflow.Discover(ctx, c.Server, rt.Client)
 	if err != nil {
 		return err
 	}
@@ -109,12 +101,12 @@ type RegisterCmd struct {
 	TokenEndpointAuthMethod string   `enum:"client_secret_basic,client_secret_post,none" default:"client_secret_basic" help:"Token endpoint auth method for pre-registered clients."`
 }
 
-func (c *RegisterCmd) Run(cli *CLI, rt *Runtime) error {
+func (c *RegisterCmd) Run(ctx context.Context, cli *CLI, rt *Runtime) error {
 	st, err := state.Load(cli.State)
 	if err != nil {
 		return err
 	}
-	if err := oauthflow.Register(rt.context(), st, oauthflow.RegisterOptions{
+	if err := oauthflow.Register(ctx, st, oauthflow.RegisterOptions{
 		RedirectURL:             c.RedirectURL,
 		ClientName:              c.ClientName,
 		Scopes:                  c.Scope,
@@ -144,12 +136,11 @@ type AuthorizeCmd struct {
 	DumpSensitive bool `help:"Print full token values instead of fingerprints."`
 }
 
-func (c *AuthorizeCmd) Run(cli *CLI, rt *Runtime) error {
+func (c *AuthorizeCmd) Run(ctx context.Context, cli *CLI, rt *Runtime) error {
 	st, err := state.Load(cli.State)
 	if err != nil {
 		return err
 	}
-	ctx := rt.context()
 	handler, closeFn, err := oauthflow.BuildAuthorizationHandler(ctx, st, oauthflow.AuthorizeOptions{
 		CallbackPort: c.CallbackPort,
 		OpenBrowser:  c.Open,
@@ -200,13 +191,13 @@ type TokenCmd struct {
 	DumpSensitive bool `help:"Print full token values instead of fingerprints."`
 }
 
-func (c *TokenCmd) Run(cli *CLI, rt *Runtime) error {
+func (c *TokenCmd) Run(ctx context.Context, cli *CLI, rt *Runtime) error {
 	st, err := state.Load(cli.State)
 	if err != nil {
 		return err
 	}
 	if c.Refresh {
-		tok, err := oauthflow.Refresh(rt.context(), st, rt.Client)
+		tok, err := oauthflow.Refresh(ctx, st, rt.Client)
 		if err != nil {
 			return err
 		}
@@ -229,12 +220,11 @@ type CallCmd struct {
 	Method string `arg:"" default:"tools/list" enum:"ping,tools/list,resources/list,prompts/list" help:"MCP method to call."`
 }
 
-func (c *CallCmd) Run(cli *CLI, rt *Runtime) error {
+func (c *CallCmd) Run(ctx context.Context, cli *CLI, rt *Runtime) error {
 	st, err := state.Load(cli.State)
 	if err != nil {
 		return err
 	}
-	ctx := rt.context()
 	refreshed := false
 	if tokenNeedsRefresh(st.CurrentToken, time.Now()) {
 		if err := refreshSavedToken(ctx, st, rt.Client); err != nil {
@@ -274,7 +264,7 @@ type RotateCmd struct {
 	Method     string        `default:"tools/list" enum:"ping,tools/list,resources/list,prompts/list" help:"MCP method used to validate tokens."`
 }
 
-func (c *RotateCmd) Run(cli *CLI, rt *Runtime) error {
+func (c *RotateCmd) Run(ctx context.Context, cli *CLI, rt *Runtime) error {
 	st, err := state.Load(cli.State)
 	if err != nil {
 		return err
@@ -282,7 +272,6 @@ func (c *RotateCmd) Run(cli *CLI, rt *Runtime) error {
 	if c.Iterations < 1 {
 		return fmt.Errorf("iterations must be greater than zero")
 	}
-	ctx := rt.context()
 	runAttempts := make([]state.RotationAttempt, 0, c.Iterations)
 	for i := 1; i <= c.Iterations; i++ {
 		before := ""
@@ -347,7 +336,7 @@ type CheckOldRefreshTokensCmd struct {
 	IncludeCurrent bool `help:"Also test the current refresh token after historical tokens."`
 }
 
-func (c *CheckOldRefreshTokensCmd) Run(cli *CLI, rt *Runtime) error {
+func (c *CheckOldRefreshTokensCmd) Run(ctx context.Context, cli *CLI, rt *Runtime) error {
 	if c.Limit < 0 {
 		return fmt.Errorf("limit must be zero or greater")
 	}
@@ -358,7 +347,6 @@ func (c *CheckOldRefreshTokensCmd) Run(cli *CLI, rt *Runtime) error {
 	if len(st.PreviousTokens) == 0 && !c.IncludeCurrent {
 		return fmt.Errorf("no historical tokens saved; refresh or rotate first, or pass --include-current")
 	}
-	ctx := rt.context()
 	checks := make([]state.OldRefreshTokenCheck, 0, len(st.PreviousTokens)+1)
 	tested := 0
 	for idx, tok := range st.PreviousTokens {
@@ -407,21 +395,21 @@ func main() {
 		kong.Description("Inspect MCP OAuth flows and test token rotation."),
 		kong.Bind(&cli),
 	)
-	ctx, err := parser.Parse(os.Args[1:])
+	kctx, err := parser.Parse(os.Args[1:])
 	parser.FatalIfErrorf(err)
 	runCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	kctx.BindTo(runCtx, (*context.Context)(nil))
 	logger := newLogger(os.Stderr, cli.LogLevel, cli.LogFormat)
 	rt := &Runtime{
-		Ctx:     runCtx,
 		Stdout:  os.Stdout,
 		Stderr:  os.Stderr,
 		Logger:  logger,
 		Client:  clientWithUserAgent(&http.Client{Timeout: defaultHTTPTimeout}, app.UserAgent(version)),
 		Version: version,
 	}
-	err = ctx.Run(rt)
-	ctx.FatalIfErrorf(err)
+	err = kctx.Run(rt)
+	kctx.FatalIfErrorf(err)
 }
 
 type userAgentTransport struct {
