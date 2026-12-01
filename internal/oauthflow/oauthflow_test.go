@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 
@@ -419,14 +420,14 @@ func TestRegisterPreregisteredAndDynamic(t *testing.T) {
 		t.Fatalf("unexpected preregistered client: %#v", st.Client)
 	}
 
-	// Dynamic registration without registration_endpoint must fail.
+	// Dynamic registration without registration_endpoint must fail with --client-id guidance.
 	stNoReg := &state.State{
 		Discovery: &state.DiscoveryState{
 			AuthServer: &oauthex.AuthServerMeta{Issuer: "https://auth.example.com"},
 		},
 	}
-	if err := Register(context.Background(), stNoReg, RegisterOptions{}, nil); err == nil {
-		t.Fatal("expected error when registration_endpoint is missing")
+	if err := Register(context.Background(), stNoReg, RegisterOptions{}, nil); err == nil || !strings.Contains(err.Error(), "--client-id") {
+		t.Fatalf("missing registration_endpoint error = %v, want substring %q", err, "--client-id")
 	}
 
 	// Dynamic registration succeeds and records client state.
@@ -457,10 +458,16 @@ func TestRegisterPreregisteredAndDynamic(t *testing.T) {
 	}, dynClient); err != nil {
 		t.Fatal(err)
 	}
-	if gotBody.ClientName != "mcp-oauth-cli" || gotBody.Scope != "mcp:read offline_access" {
+	if gotBody.ClientName != "mcp-oauth-cli" || gotBody.Scope != "mcp:read offline_access" || !slices.Equal(gotBody.RedirectURIs, []string{"http://localhost:4000"}) {
 		t.Fatalf("unexpected DCR payload: %#v", gotBody)
 	}
-	if stDyn.Client == nil || stDyn.Client.Mode != "dynamic" || stDyn.Client.ClientID != "dyn-id" {
+	if stDyn.Client == nil ||
+		stDyn.Client.Mode != "dynamic" ||
+		stDyn.Client.ClientID != "dyn-id" ||
+		stDyn.Client.ClientSecret != "dyn-sec" ||
+		stDyn.Client.TokenEndpointAuthMethod != "client_secret_basic" ||
+		stDyn.Client.Registration == nil ||
+		stDyn.Client.Registration.ClientID != "dyn-id" {
 		t.Fatalf("unexpected dynamic client state: %#v", stDyn.Client)
 	}
 }

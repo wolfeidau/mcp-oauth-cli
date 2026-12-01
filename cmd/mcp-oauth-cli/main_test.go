@@ -8,11 +8,13 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
 
 	"github.com/wolfeidau/mcp-oauth-cli/internal/mcptest"
@@ -498,28 +500,137 @@ func TestTokenAndShowJSONCommands(t *testing.T) {
 	}
 }
 
-func TestRotateAndCheckOldRefreshTokensCommands(t *testing.T) {
-	stateFile := filepath.Join(t.TempDir(), "state.json")
-	st := &state.State{
-		Discovery: &state.DiscoveryState{
-			ServerURL: "https://mcp.example.com/mcp",
-			AuthServer: &oauthex.AuthServerMeta{
-				Issuer:        "https://auth.example.com",
-				TokenEndpoint: "https://auth.example.com/token",
+func TestRotateCmdSuccessAndFailures(t *testing.T) {
+	baseState := func(t *testing.T) string {
+		t.Helper()
+		stateFile := filepath.Join(t.TempDir(), "state.json")
+		st := &state.State{
+			Discovery: &state.DiscoveryState{
+				ServerURL: "https://mcp.example.com/mcp",
+				AuthServer: &oauthex.AuthServerMeta{
+					Issuer:        "https://auth.example.com",
+					TokenEndpoint: "https://auth.example.com/token",
+				},
 			},
-		},
-		Client: &state.ClientState{ClientID: "c1", TokenEndpointAuthMethod: "none"},
+			Client: &state.ClientState{ClientID: "c1", TokenEndpointAuthMethod: "none"},
+			RotationAttempts: []state.RotationAttempt{
+				{Iteration: 99, BeforeFingerprint: "prior-run", Rotated: true},
+			},
+		}
+		state.SetToken(st, state.TokenState{AccessToken: "access-1", RefreshToken: "refresh-1", TokenType: "Bearer"})
+		if err := state.Save(stateFile, st); err != nil {
+			t.Fatal(err)
+		}
+		return stateFile
 	}
-	state.SetToken(st, state.TokenState{AccessToken: "a1", RefreshToken: "r-old-1"})
-	state.SetToken(st, state.TokenState{AccessToken: "a2", RefreshToken: ""})
-	state.SetToken(st, state.TokenState{AccessToken: "a3", RefreshToken: "r-old-2"})
-	state.SetToken(st, state.TokenState{AccessToken: "a4", RefreshToken: "r-current"})
-	if err := state.Save(stateFile, st); err != nil {
+
+	if err := (&RotateCmd{Iterations: 0}).Run(context.Background(), &CLI{State: baseState(t)}, &Runtime{Stdout: io.Discard}); err == nil {
+		t.Fatal("expected error for iterations < 1")
+	}
+
+	// Pre-refresh MCP call failure persists a failed RotationAttempt.
+	failFile := baseState(t)
+	failClient := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return nil, errors.New("mcp unreachable")
+		}),
+	}
+	failRT := &Runtime{Stdout: io.Discard, Stderr: io.Discard, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Client: failClient, Version: "test"}
+	if err := (&RotateCmd{Iterations: 1, Delay: 0, Method: "tools/list"}).Run(context.Background(), &CLI{State: failFile}, failRT); err == nil || !strings.Contains(err.Error(), "mcp unreachable") {
+		t.Fatalf("pre-refresh failure error = %v", err)
+	}
+	loadedFail, err := state.Load(failFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loadedFail.RotationAttempts) != 2 || loadedFail.RotationAttempts[1].Error == "" || loadedFail.RotationAttempts[1].BeforeFingerprint != state.Fingerprint("access-1") {
+		t.Fatalf("failed rotation attempt not persisted: %#v", loadedFail.RotationAttempts)
+	}
+
+	// Full rotation flow using an in-memory MCP StreamableHTTPHandler (no sockets):
+	// Iteration 1 rotates access-1 -> access-2 (Rotated: true),
+	// Iteration 2 reuses access-2 -> access-2 (Rotated: false).
+	mcpServer := mcp.NewServer(&mcp.Implementation{Name: "test-mcp", Version: "1.0.0"}, nil)
+	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpServer }, &mcp.StreamableHTTPOptions{Stateless: true})
+	refreshCount := 0
+	okClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.String() == "https://auth.example.com/token" {
+				refreshCount++
+				if refreshCount == 1 {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"access_token":"access-2","refresh_token":"refresh-2","token_type":"Bearer"}`)),
+					}, nil
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"access_token":"access-2","refresh_token":"refresh-3","token_type":"Bearer"}`)),
+				}, nil
+			}
+			rec := httptest.NewRecorder()
+			mcpHandler.ServeHTTP(rec, req)
+			return rec.Result(), nil
+		}),
+	}
+
+	okFile := baseState(t)
+	var out bytes.Buffer
+	okRT := &Runtime{Stdout: &out, Stderr: io.Discard, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Client: okClient, Version: "test"}
+	if err := (&RotateCmd{Iterations: 2, Delay: 0, Method: "tools/list"}).Run(context.Background(), &CLI{State: okFile}, okRT); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := (&RotateCmd{Iterations: 0}).Run(context.Background(), &CLI{State: stateFile}, &Runtime{Stdout: io.Discard}); err == nil {
-		t.Fatal("expected error for iterations < 1")
+	var runAttempts []state.RotationAttempt
+	if err := json.Unmarshal(out.Bytes(), &runAttempts); err != nil {
+		t.Fatal(err)
+	}
+	if len(runAttempts) != 2 {
+		t.Fatalf("stdout attempts length = %d, want 2 (current run only)", len(runAttempts))
+	}
+	if !runAttempts[0].Rotated || runAttempts[0].BeforeFingerprint != state.Fingerprint("access-1") || runAttempts[0].AfterFingerprint != state.Fingerprint("access-2") {
+		t.Fatalf("unexpected iteration 1 attempt: %#v", runAttempts[0])
+	}
+	if runAttempts[1].Rotated || runAttempts[1].BeforeFingerprint != state.Fingerprint("access-2") || runAttempts[1].AfterFingerprint != state.Fingerprint("access-2") {
+		t.Fatalf("unexpected iteration 2 attempt: %#v", runAttempts[1])
+	}
+
+	loadedOK, err := state.Load(okFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loadedOK.RotationAttempts) != 3 {
+		t.Fatalf("persisted RotationAttempts = %d, want 3 (1 prior + 2 new)", len(loadedOK.RotationAttempts))
+	}
+	if loadedOK.CurrentToken == nil || loadedOK.CurrentToken.RefreshToken != "refresh-3" {
+		t.Fatalf("persisted CurrentToken = %#v", loadedOK.CurrentToken)
+	}
+}
+
+func TestCheckOldRefreshTokensCmd(t *testing.T) {
+	newState := func(t *testing.T) string {
+		t.Helper()
+		stateFile := filepath.Join(t.TempDir(), "state.json")
+		st := &state.State{
+			Discovery: &state.DiscoveryState{
+				ServerURL: "https://mcp.example.com/mcp",
+				AuthServer: &oauthex.AuthServerMeta{
+					Issuer:        "https://auth.example.com",
+					TokenEndpoint: "https://auth.example.com/token",
+				},
+			},
+			Client: &state.ClientState{ClientID: "c1", TokenEndpointAuthMethod: "none"},
+		}
+		state.SetToken(st, state.TokenState{AccessToken: "a1", RefreshToken: "r-old-1"})
+		state.SetToken(st, state.TokenState{AccessToken: "a2", RefreshToken: ""})
+		state.SetToken(st, state.TokenState{AccessToken: "a3", RefreshToken: "r-old-2"})
+		state.SetToken(st, state.TokenState{AccessToken: "a4", RefreshToken: "r-current"})
+		if err := state.Save(stateFile, st); err != nil {
+			t.Fatal(err)
+		}
+		return stateFile
 	}
 
 	httpClient := &http.Client{
@@ -545,13 +656,35 @@ func TestRotateAndCheckOldRefreshTokensCommands(t *testing.T) {
 		}),
 	}
 
-	var out bytes.Buffer
-	rt := &Runtime{Stdout: &out, Stderr: io.Discard, Logger: newLogger(io.Discard, "warn", "text"), Client: httpClient}
-	err := (&CheckOldRefreshTokensCmd{Limit: 2, IncludeCurrent: true}).Run(context.Background(), &CLI{State: stateFile, Format: "json"}, rt)
+	// Limit: 1 must truncate the two non-empty historical tokens to 1, plus current.
+	limitedFile := newState(t)
+	var limitedOut bytes.Buffer
+	rt := &Runtime{Stdout: &limitedOut, Stderr: io.Discard, Logger: newLogger(io.Discard, "warn", "text"), Client: httpClient}
+	if err := (&CheckOldRefreshTokensCmd{Limit: 1, IncludeCurrent: true}).Run(context.Background(), &CLI{State: limitedFile, Format: "json"}, rt); err != nil {
+		t.Fatal(err)
+	}
+	var limitedChecks []state.OldRefreshTokenCheck
+	if err := json.Unmarshal(limitedOut.Bytes(), &limitedChecks); err != nil {
+		t.Fatal(err)
+	}
+	if len(limitedChecks) != 2 || limitedChecks[0].HistoryIndex != 0 || limitedChecks[1].HistoryIndex != -1 {
+		t.Fatalf("Limit: 1 checks = %#v, want [history 0, current -1]", limitedChecks)
+	}
+	loadedLimited, err := state.Load(limitedFile)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(loadedLimited.OldRefreshChecks) != 2 {
+		t.Fatalf("persisted OldRefreshChecks = %d, want 2", len(loadedLimited.OldRefreshChecks))
+	}
 
+	// Limit: 0 tests all non-empty historical tokens (skipping index 1) plus current.
+	allFile := newState(t)
+	var out bytes.Buffer
+	rt.Stdout = &out
+	if err := (&CheckOldRefreshTokensCmd{Limit: 0, IncludeCurrent: true}).Run(context.Background(), &CLI{State: allFile, Format: "json"}, rt); err != nil {
+		t.Fatal(err)
+	}
 	var checks []state.OldRefreshTokenCheck
 	if err := json.Unmarshal(out.Bytes(), &checks); err != nil {
 		t.Fatal(err)
@@ -568,6 +701,13 @@ func TestRotateAndCheckOldRefreshTokensCommands(t *testing.T) {
 	if !checks[2].Usable || !checks[2].RefreshTokenRotated || checks[2].HistoryIndex != -1 {
 		t.Fatalf("unexpected check[2]: %#v", checks[2])
 	}
+	loadedAll, err := state.Load(allFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loadedAll.OldRefreshChecks) != 3 {
+		t.Fatalf("persisted OldRefreshChecks = %d, want 3", len(loadedAll.OldRefreshChecks))
+	}
 
 	// Empty history without --include-current must fail.
 	emptyFile := filepath.Join(t.TempDir(), "empty.json")
@@ -577,10 +717,54 @@ func TestRotateAndCheckOldRefreshTokensCommands(t *testing.T) {
 }
 
 func TestNewLoggerLevelsAndFormats(t *testing.T) {
-	for _, level := range []string{"debug", "info", "warn", "error", "unknown"} {
+	levelCases := []struct {
+		level     string
+		wantDebug bool
+		wantInfo  bool
+		wantWarn  bool
+		wantError bool
+	}{
+		{level: "debug", wantDebug: true, wantInfo: true, wantWarn: true, wantError: true},
+		{level: "info", wantDebug: false, wantInfo: true, wantWarn: true, wantError: true},
+		{level: "warn", wantDebug: false, wantInfo: false, wantWarn: true, wantError: true},
+		{level: "error", wantDebug: false, wantInfo: false, wantWarn: false, wantError: true},
+		{level: "unknown", wantDebug: false, wantInfo: true, wantWarn: true, wantError: true},
+	}
+
+	for _, tc := range levelCases {
 		for _, format := range []string{"text", "json"} {
-			if logger := newLogger(io.Discard, level, format); logger == nil {
-				t.Fatalf("newLogger(%q, %q) returned nil", level, format)
+			var buf bytes.Buffer
+			logger := newLogger(&buf, tc.level, format)
+			logger.Debug("msg-debug")
+			logger.Info("msg-info")
+			logger.Warn("msg-warn")
+			logger.Error("msg-error")
+
+			out := buf.String()
+			if strings.Contains(out, "msg-debug") != tc.wantDebug {
+				t.Fatalf("level=%s format=%s debug mismatch:\n%s", tc.level, format, out)
+			}
+			if strings.Contains(out, "msg-info") != tc.wantInfo {
+				t.Fatalf("level=%s format=%s info mismatch:\n%s", tc.level, format, out)
+			}
+			if strings.Contains(out, "msg-warn") != tc.wantWarn {
+				t.Fatalf("level=%s format=%s warn mismatch:\n%s", tc.level, format, out)
+			}
+			if strings.Contains(out, "msg-error") != tc.wantError {
+				t.Fatalf("level=%s format=%s error mismatch:\n%s", tc.level, format, out)
+			}
+
+			lines := strings.Split(strings.TrimSpace(out), "\n")
+			if format == "json" {
+				var entry map[string]any
+				if err := json.Unmarshal([]byte(lines[0]), &entry); err != nil {
+					t.Fatalf("level=%s json format invalid JSON %q: %v", tc.level, lines[0], err)
+				}
+				if entry["msg"] == nil || entry["level"] == nil {
+					t.Fatalf("json log entry missing fields: %#v", entry)
+				}
+			} else if !strings.Contains(lines[0], "level=") || !strings.Contains(lines[0], "msg=") {
+				t.Fatalf("text log entry unexpected format: %q", lines[0])
 			}
 		}
 	}

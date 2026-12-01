@@ -172,19 +172,31 @@ func TestAppendCallAndPreconditions(t *testing.T) {
 		t.Fatalf("ping AppendCall overwrote tools: %#v", st.Tools)
 	}
 
+	AppendCall(st, "ping", nil, nil)
+	if len(st.Calls) != 3 || !st.Calls[2].OK || st.Calls[2].Summary != "" {
+		t.Fatalf("AppendCall with nil res and nil err failed: %#v", st.Calls)
+	}
+
 	AppendCall(st, "ping", nil, errors.New("boom"))
-	if len(st.Calls) != 3 || st.Calls[2].OK || st.Calls[2].Error != "boom" {
-		t.Fatalf("unexpected error CallRecord: %#v", st.Calls[2])
+	if len(st.Calls) != 4 || st.Calls[3].OK || st.Calls[3].Error != "boom" {
+		t.Fatalf("unexpected error CallRecord: %#v", st.Calls[3])
 	}
 
 	c := &Client{}
-	if _, err := c.Call(context.Background(), &state.State{}, "ping"); err == nil {
-		t.Fatal("expected error when server URL is missing")
+	err := func() error {
+		_, err := c.Call(context.Background(), &state.State{
+			CurrentToken: &state.TokenState{AccessToken: "a1"},
+		}, "ping")
+		return err
+	}()
+	if err == nil || !strings.Contains(err.Error(), "server URL is missing") {
+		t.Fatalf("missing server error = %v, want substring %q", err, "server URL is missing")
 	}
-	if _, err := c.Call(context.Background(), &state.State{
+	_, err = c.Call(context.Background(), &state.State{
 		Discovery: &state.DiscoveryState{ServerURL: "https://mcp.example.com/mcp"},
-	}, "ping"); err == nil {
-		t.Fatal("expected error when access token is missing")
+	}, "ping")
+	if err == nil || !strings.Contains(err.Error(), "access token is missing") {
+		t.Fatalf("missing token error = %v, want substring %q", err, "access token is missing")
 	}
 
 	if oauthToken(nil) != nil {
