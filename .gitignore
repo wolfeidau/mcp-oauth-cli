@@ -1,3 +1,6 @@
 .mcp-oauth-cli*
 /mcp-oauth-cli
 
+*.out
+coverage.*
+tests.json
