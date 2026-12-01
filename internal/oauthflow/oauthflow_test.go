@@ -23,17 +23,8 @@ func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return fn(req)
 }
 
-func TestCodeChallenge(t *testing.T) {
-	const verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
-	const want = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
-
-	if got := CodeChallenge(verifier); got != want {
-		t.Fatalf("CodeChallenge() = %q, want %q", got, want)
-	}
-}
-
 func TestProtectedResourceMetadataURLs(t *testing.T) {
-	got, err := protectedResourceMetadataURLs("", "https://example.com/mcp")
+	got, err := protectedResourceMetadataURLs("https://example.com/mcp")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +44,7 @@ func TestProtectedResourceMetadataURLs(t *testing.T) {
 		t.Fatalf("second resource URL = %q", got[1].resourceURL)
 	}
 
-	root, err := protectedResourceMetadataURLs("", "https://example.com/?foo=bar#frag")
+	root, err := protectedResourceMetadataURLs("https://example.com/?foo=bar#frag")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +58,7 @@ func TestProtectedResourceMetadataURLs(t *testing.T) {
 		t.Fatalf("root resource URL = %q", root[0].resourceURL)
 	}
 
-	withQuery, err := protectedResourceMetadataURLs("", "https://example.com/mcp?x=1#sec")
+	withQuery, err := protectedResourceMetadataURLs("https://example.com/mcp?x=1#sec")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +66,7 @@ func TestProtectedResourceMetadataURLs(t *testing.T) {
 		t.Fatalf("metadata URL kept query/fragment: %q", withQuery[0].metadataURL)
 	}
 
-	if _, err := protectedResourceMetadataURLs("", "not-a-url"); err == nil {
+	if _, err := protectedResourceMetadataURLs("not-a-url"); err == nil {
 		t.Fatal("expected error for invalid URL")
 	}
 }

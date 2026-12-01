@@ -62,8 +62,11 @@ func ConnectWithHandler(ctx context.Context, serverURL string, handler auth.OAut
 		OAuthHandler:         handler,
 		DisableStandaloneSSE: true,
 	}
-	_ = logger
-	client := mcp.NewClient(&mcp.Implementation{Name: app.Name, Version: version}, nil)
+	var opts *mcp.ClientOptions
+	if logger != nil {
+		opts = &mcp.ClientOptions{Logger: logger}
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: app.Name, Version: version}, opts)
 	session, err := client.Connect(ctx, transport, nil)
 	if err != nil {
 		return nil, err
@@ -83,7 +86,9 @@ func Call(ctx context.Context, st *state.State, method string, httpClient *http.
 		return nil, err
 	}
 	defer func() {
-		_ = session.Close()
+		if closeErr := session.Close(); closeErr != nil && logger != nil {
+			logger.Debug("failed to close MCP session", slog.String("error", closeErr.Error()))
+		}
 	}()
 	instructions := ServerInstructions(session)
 	res, err := call(ctx, session, method)

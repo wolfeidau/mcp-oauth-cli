@@ -2,7 +2,6 @@ package oauthflow
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -57,7 +56,7 @@ func Discover(ctx context.Context, serverURL string, client *http.Client) (*Disc
 	if serverURL == "" {
 		return nil, errors.New("server URL is required")
 	}
-	candidates, err := protectedResourceMetadataURLs("", serverURL)
+	candidates, err := protectedResourceMetadataURLs(serverURL)
 	if err != nil {
 		return nil, err
 	}
@@ -135,7 +134,7 @@ func Register(ctx context.Context, st *state.State, opts RegisterOptions, client
 	return nil
 }
 
-func BuildAuthorizationHandler(ctx context.Context, st *state.State, opts AuthorizeOptions, client *http.Client) (*auth.AuthorizationCodeHandler, func(), error) {
+func BuildAuthorizationHandler(st *state.State, opts AuthorizeOptions, client *http.Client) (*auth.AuthorizationCodeHandler, func(), error) {
 	if err := st.RequireServer(); err != nil {
 		return nil, nil, err
 	}
@@ -183,7 +182,6 @@ func BuildAuthorizationHandler(ctx context.Context, st *state.State, opts Author
 		closeFn()
 		return nil, nil, err
 	}
-	_ = ctx
 	return handler, closeFn, nil
 }
 
@@ -222,7 +220,7 @@ func TokenFromSource(ctx context.Context, handler auth.OAuthHandler) (*state.Tok
 	if tok == nil {
 		return nil, errors.New("oauth token source returned nil token")
 	}
-	return tokenStateFromOAuth(tok, nil), nil
+	return tokenStateFromOAuth(tok), nil
 }
 
 func Refresh(ctx context.Context, st *state.State, client *http.Client) (*state.TokenState, error) {
@@ -322,21 +320,13 @@ func VerifyPKCES256(asm *oauthex.AuthServerMeta) bool {
 	return false
 }
 
-func CodeChallenge(verifier string) string {
-	sum := sha256.Sum256([]byte(verifier))
-	return base64.RawURLEncoding.EncodeToString(sum[:])
-}
-
 type metadataCandidate struct {
 	metadataURL string
 	resourceURL string
 }
 
-func protectedResourceMetadataURLs(metadataURL, resourceURL string) ([]metadataCandidate, error) {
+func protectedResourceMetadataURLs(resourceURL string) ([]metadataCandidate, error) {
 	var urls []metadataCandidate
-	if metadataURL != "" {
-		urls = append(urls, metadataCandidate{metadataURL: metadataURL, resourceURL: resourceURL})
-	}
 	ru, err := url.Parse(resourceURL)
 	if err != nil {
 		return nil, fmt.Errorf("invalid server URL %q: %w", resourceURL, err)
@@ -557,14 +547,12 @@ func (r tokenResponse) toTokenState(raw []byte) *state.TokenState {
 	}
 }
 
-func tokenStateFromOAuth(tok *oauth2.Token, raw []byte) *state.TokenState {
+func tokenStateFromOAuth(tok *oauth2.Token) *state.TokenState {
 	if tok == nil {
 		return nil
 	}
 	scope, _ := tok.Extra("scope").(string)
-	if len(raw) == 0 {
-		raw, _ = json.Marshal(tok)
-	}
+	raw, _ := json.Marshal(tok)
 	return &state.TokenState{
 		AccessToken:  tok.AccessToken,
 		TokenType:    tok.TokenType,
