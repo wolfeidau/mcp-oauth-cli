@@ -20,8 +20,8 @@ func TokenSummary(w io.Writer, tok *state.TokenState, dumpSensitive bool) {
 		_, _ = fmt.Fprintln(w, "No token saved.")
 		return
 	}
-	_, _ = fmt.Fprintf(w, "access_token: %s\n", secret(tok.AccessToken, tok.AccessFingerprint, dumpSensitive))
-	_, _ = fmt.Fprintf(w, "refresh_token: %s\n", secret(tok.RefreshToken, tok.RefreshFingerprint, dumpSensitive))
+	_, _ = fmt.Fprintf(w, "access_token: %s\n", secret(tok.AccessToken, tok.EffectiveAccessFingerprint(), dumpSensitive))
+	_, _ = fmt.Fprintf(w, "refresh_token: %s\n", secret(tok.RefreshToken, tok.EffectiveRefreshFingerprint(), dumpSensitive))
 	_, _ = fmt.Fprintf(w, "token_type: %s\n", tok.TokenType)
 	if !tok.Expiry.IsZero() {
 		_, _ = fmt.Fprintf(w, "expiry: %s\n", tok.Expiry.Format(time.RFC3339))
@@ -62,8 +62,8 @@ func secret(value, fingerprint string, dumpSensitive bool) string {
 	if dumpSensitive {
 		return value
 	}
-	if fingerprint == "" {
-		fingerprint = state.Fingerprint(value)
+	if fingerprint != "" {
+		return "sha256:" + fingerprint
 	}
-	return "sha256:" + fingerprint
+	return state.Redacted(value)
 }

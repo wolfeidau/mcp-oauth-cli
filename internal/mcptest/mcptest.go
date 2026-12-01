@@ -55,7 +55,21 @@ type CallResult struct {
 	Instructions string
 }
 
-func ConnectWithHandler(ctx context.Context, serverURL string, handler auth.OAuthHandler, httpClient *http.Client, version string, logger *slog.Logger) (*mcp.ClientSession, error) {
+type Client struct {
+	HTTPClient *http.Client
+	Version    string
+	Logger     *slog.Logger
+}
+
+func (c *Client) ConnectWithHandler(ctx context.Context, serverURL string, handler auth.OAuthHandler) (*mcp.ClientSession, error) {
+	var httpClient *http.Client
+	var version string
+	var logger *slog.Logger
+	if c != nil {
+		httpClient = c.HTTPClient
+		version = c.Version
+		logger = c.Logger
+	}
 	transport := &mcp.StreamableClientTransport{
 		Endpoint:             serverURL,
 		HTTPClient:           httpClient,
@@ -74,20 +88,20 @@ func ConnectWithHandler(ctx context.Context, serverURL string, handler auth.OAut
 	return session, nil
 }
 
-func Call(ctx context.Context, st *state.State, method string, httpClient *http.Client, version string, logger *slog.Logger) (*CallResult, error) {
+func (c *Client) Call(ctx context.Context, st *state.State, method string) (*CallResult, error) {
 	if err := st.RequireServer(); err != nil {
 		return nil, err
 	}
 	if err := st.RequireToken(); err != nil {
 		return nil, err
 	}
-	session, err := ConnectWithHandler(ctx, st.Discovery.ServerURL, &StaticOAuthHandler{Token: oauthToken(st.CurrentToken)}, httpClient, version, logger)
+	session, err := c.ConnectWithHandler(ctx, st.Discovery.ServerURL, &StaticOAuthHandler{Token: oauthToken(st.CurrentToken)})
 	if err != nil {
 		return nil, err
 	}
 	defer func() {
-		if closeErr := session.Close(); closeErr != nil && logger != nil {
-			logger.Debug("failed to close MCP session", slog.String("error", closeErr.Error()))
+		if closeErr := session.Close(); closeErr != nil && c != nil && c.Logger != nil {
+			c.Logger.Debug("failed to close MCP session", slog.String("error", closeErr.Error()))
 		}
 	}()
 	instructions := ServerInstructions(session)
