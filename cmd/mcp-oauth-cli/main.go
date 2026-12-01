@@ -2,12 +2,17 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
+	"os/signal"
+	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/alecthomas/kong"
@@ -18,6 +23,8 @@ import (
 	"github.com/wolfeidau/mcp-oauth-cli/internal/report"
 	"github.com/wolfeidau/mcp-oauth-cli/internal/state"
 )
+
+const defaultHTTPTimeout = 30 * time.Second
 
 var version = "0.1.0"
 
@@ -45,18 +52,25 @@ type Runtime struct {
 	Version string
 }
 
+func (rt *Runtime) stderr() io.Writer {
+	if rt != nil && rt.Stderr != nil {
+		return rt.Stderr
+	}
+	return os.Stderr
+}
+
 type DiscoverCmd struct {
 	Server string `required:"" help:"Streamable HTTP MCP server URL."`
 	Out    string `type:"path" help:"Write state to this path instead of --state."`
 }
 
-func (c *DiscoverCmd) Run(cli *CLI, rt *Runtime) error {
+func (c *DiscoverCmd) Run(ctx context.Context, cli *CLI, rt *Runtime) error {
 	path := statePath(cli, c.Out)
 	st, err := state.Load(path)
 	if err != nil {
 		return err
 	}
-	res, err := oauthflow.Discover(context.Background(), c.Server, rt.Client)
+	res, err := oauthflow.Discover(ctx, c.Server, rt.Client)
 	if err != nil {
 		return err
 	}
@@ -80,19 +94,19 @@ func (c *DiscoverCmd) Run(cli *CLI, rt *Runtime) error {
 
 type RegisterCmd struct {
 	RedirectURL             string   `help:"OAuth redirect URL. Defaults to localhost callback."`
-	ClientName              string   `default:"oauth2-mcp-tester" help:"Client name for dynamic registration."`
+	ClientName              string   `default:"mcp-oauth-cli" help:"Client name for dynamic registration."`
 	Scope                   []string `help:"OAuth scopes requested during dynamic registration."`
 	ClientID                string   `env:"OAUTH_CLIENT_ID" help:"Pre-registered OAuth client ID."`
 	ClientSecret            string   `env:"OAUTH_CLIENT_SECRET" help:"Pre-registered OAuth client secret."`
 	TokenEndpointAuthMethod string   `enum:"client_secret_basic,client_secret_post,none" default:"client_secret_basic" help:"Token endpoint auth method for pre-registered clients."`
 }
 
-func (c *RegisterCmd) Run(cli *CLI, rt *Runtime) error {
+func (c *RegisterCmd) Run(ctx context.Context, cli *CLI, rt *Runtime) error {
 	st, err := state.Load(cli.State)
 	if err != nil {
 		return err
 	}
-	if err := oauthflow.Register(context.Background(), st, oauthflow.RegisterOptions{
+	if err := oauthflow.Register(ctx, st, oauthflow.RegisterOptions{
 		RedirectURL:             c.RedirectURL,
 		ClientName:              c.ClientName,
 		Scopes:                  c.Scope,
@@ -122,34 +136,34 @@ type AuthorizeCmd struct {
 	DumpSensitive bool `help:"Print full token values instead of fingerprints."`
 }
 
-func (c *AuthorizeCmd) Run(cli *CLI, rt *Runtime) error {
+func (c *AuthorizeCmd) Run(ctx context.Context, cli *CLI, rt *Runtime) error {
 	st, err := state.Load(cli.State)
 	if err != nil {
 		return err
 	}
-	handler, closeFn, err := oauthflow.BuildAuthorizationHandler(context.Background(), st, oauthflow.AuthorizeOptions{
+	handler, closeFn, err := oauthflow.BuildAuthorizationHandler(ctx, st, oauthflow.AuthorizeOptions{
 		CallbackPort: c.CallbackPort,
 		OpenBrowser:  c.Open,
-		Out:          rt.Stdout,
+		Out:          rt.stderr(),
 		Logger:       rt.Logger,
 	}, rt.Client)
 	if err != nil {
 		return err
 	}
 	defer closeFn()
-	session, err := mcptest.ConnectWithHandler(context.Background(), st.Discovery.ServerURL, handler, rt.Client, rt.Version, rt.Logger)
+	session, err := mcptest.ConnectWithHandler(ctx, st.Discovery.ServerURL, handler, rt.Client, rt.Version, rt.Logger)
 	if err != nil {
 		return err
 	}
 	defer func() {
 		_ = session.Close()
 	}()
-	tools, err := mcptest.ListTools(context.Background(), session)
+	tools, err := mcptest.ListTools(ctx, session)
 	if err != nil {
 		return err
 	}
 	instructions := mcptest.ServerInstructions(session)
-	tok, err := oauthflow.TokenFromSource(context.Background(), handler)
+	tok, err := oauthflow.TokenFromSource(ctx, handler)
 	if err != nil {
 		return err
 	}
@@ -161,6 +175,12 @@ func (c *AuthorizeCmd) Run(cli *CLI, rt *Runtime) error {
 	if err := state.Save(cli.State, st); err != nil {
 		return err
 	}
+	if cli.Format == "json" {
+		if c.DumpSensitive {
+			return report.JSON(rt.Stdout, st.CurrentToken)
+		}
+		return report.JSON(rt.Stdout, redactedToken(st.CurrentToken))
+	}
 	report.TokenSummary(rt.Stdout, st.CurrentToken, c.DumpSensitive)
 	return nil
 }
@@ -171,13 +191,13 @@ type TokenCmd struct {
 	DumpSensitive bool `help:"Print full token values instead of fingerprints."`
 }
 
-func (c *TokenCmd) Run(cli *CLI, rt *Runtime) error {
+func (c *TokenCmd) Run(ctx context.Context, cli *CLI, rt *Runtime) error {
 	st, err := state.Load(cli.State)
 	if err != nil {
 		return err
 	}
 	if c.Refresh {
-		tok, err := oauthflow.Refresh(context.Background(), st, rt.Client)
+		tok, err := oauthflow.Refresh(ctx, st, rt.Client)
 		if err != nil {
 			return err
 		}
@@ -200,27 +220,37 @@ type CallCmd struct {
 	Method string `arg:"" default:"tools/list" enum:"ping,tools/list,resources/list,prompts/list" help:"MCP method to call."`
 }
 
-func (c *CallCmd) Run(cli *CLI, rt *Runtime) error {
+func (c *CallCmd) Run(ctx context.Context, cli *CLI, rt *Runtime) error {
 	st, err := state.Load(cli.State)
 	if err != nil {
 		return err
 	}
-	ctx := context.Background()
+	refreshed := false
 	if tokenNeedsRefresh(st.CurrentToken, time.Now()) {
 		if err := refreshSavedToken(ctx, st, rt.Client); err != nil {
 			return err
 		}
+		refreshed = true
 	}
 	res, callErr := mcptest.Call(ctx, st, c.Method, rt.Client, rt.Version, rt.Logger)
 	if mcptest.IsSavedTokenRejected(callErr) && st.CurrentToken != nil && st.CurrentToken.RefreshToken != "" {
-		if err := refreshSavedToken(ctx, st, rt.Client); err != nil {
-			return fmt.Errorf("%w; refresh failed: %v", callErr, err)
+		if refreshErr := refreshSavedToken(ctx, st, rt.Client); refreshErr != nil {
+			err := fmt.Errorf("%w; refresh failed: %w", callErr, refreshErr)
+			if refreshed {
+				if saveErr := state.Save(cli.State, st); saveErr != nil {
+					return errors.Join(err, saveErr)
+				}
+			}
+			return err
 		}
 		res, callErr = mcptest.Call(ctx, st, c.Method, rt.Client, rt.Version, rt.Logger)
 	}
 	mcptest.AppendCall(st, c.Method, res, callErr)
-	if err := state.Save(cli.State, st); err != nil {
-		return err
+	if saveErr := state.Save(cli.State, st); saveErr != nil {
+		if callErr != nil {
+			return errors.Join(callErr, saveErr)
+		}
+		return saveErr
 	}
 	if callErr != nil {
 		return callErr
@@ -234,7 +264,7 @@ type RotateCmd struct {
 	Method     string        `default:"tools/list" enum:"ping,tools/list,resources/list,prompts/list" help:"MCP method used to validate tokens."`
 }
 
-func (c *RotateCmd) Run(cli *CLI, rt *Runtime) error {
+func (c *RotateCmd) Run(ctx context.Context, cli *CLI, rt *Runtime) error {
 	st, err := state.Load(cli.State)
 	if err != nil {
 		return err
@@ -242,48 +272,63 @@ func (c *RotateCmd) Run(cli *CLI, rt *Runtime) error {
 	if c.Iterations < 1 {
 		return fmt.Errorf("iterations must be greater than zero")
 	}
+	runAttempts := make([]state.RotationAttempt, 0, c.Iterations)
 	for i := 1; i <= c.Iterations; i++ {
 		before := ""
 		if st.CurrentToken != nil {
 			before = st.CurrentToken.AccessFingerprint
+			if before == "" {
+				before = state.Fingerprint(st.CurrentToken.AccessToken)
+			}
 		}
-		_, callErr := mcptest.Call(context.Background(), st, c.Method, rt.Client, rt.Version, rt.Logger)
+		_, callErr := mcptest.Call(ctx, st, c.Method, rt.Client, rt.Version, rt.Logger)
 		if callErr != nil {
-			st.RotationAttempts = append(st.RotationAttempts, state.RotationAttempt{
+			attempt := state.RotationAttempt{
 				Iteration: i, BeforeFingerprint: before, Error: callErr.Error(), CreatedAt: time.Now().UTC(),
-			})
-			_ = state.Save(cli.State, st)
+			}
+			st.RotationAttempts = append(st.RotationAttempts, attempt)
+			if saveErr := state.Save(cli.State, st); saveErr != nil {
+				return errors.Join(callErr, saveErr)
+			}
 			return callErr
 		}
-		tok, err := oauthflow.Refresh(context.Background(), st, rt.Client)
+		tok, stepErr := oauthflow.Refresh(ctx, st, rt.Client)
 		after := before
 		rotated := false
-		errMsg := ""
-		if err != nil {
-			errMsg = err.Error()
-		} else {
+		if stepErr == nil {
 			state.SetToken(st, *tok)
 			after = st.CurrentToken.AccessFingerprint
 			rotated = before != "" && after != "" && before != after
-			_, err = mcptest.Call(context.Background(), st, c.Method, rt.Client, rt.Version, rt.Logger)
-			if err != nil {
-				errMsg = err.Error()
+			_, stepErr = mcptest.Call(ctx, st, c.Method, rt.Client, rt.Version, rt.Logger)
+		}
+		attempt := state.RotationAttempt{
+			Iteration: i, BeforeFingerprint: before, AfterFingerprint: after, Rotated: rotated, CreatedAt: time.Now().UTC(),
+		}
+		if stepErr != nil {
+			attempt.Error = stepErr.Error()
+		}
+		st.RotationAttempts = append(st.RotationAttempts, attempt)
+		runAttempts = append(runAttempts, attempt)
+		if saveErr := state.Save(cli.State, st); saveErr != nil {
+			if stepErr != nil {
+				return errors.Join(fmt.Errorf("rotation iteration %d failed: %w", i, stepErr), saveErr)
+			}
+			return saveErr
+		}
+		if stepErr != nil {
+			return fmt.Errorf("rotation iteration %d failed: %w", i, stepErr)
+		}
+		if i < c.Iterations && c.Delay > 0 {
+			timer := time.NewTimer(c.Delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
 			}
 		}
-		st.RotationAttempts = append(st.RotationAttempts, state.RotationAttempt{
-			Iteration: i, BeforeFingerprint: before, AfterFingerprint: after, Rotated: rotated, Error: errMsg, CreatedAt: time.Now().UTC(),
-		})
-		if err := state.Save(cli.State, st); err != nil {
-			return err
-		}
-		if errMsg != "" {
-			return fmt.Errorf("rotation iteration %d failed: %s", i, errMsg)
-		}
-		if i < c.Iterations {
-			time.Sleep(c.Delay)
-		}
 	}
-	return report.JSON(rt.Stdout, st.RotationAttempts)
+	return report.JSON(rt.Stdout, runAttempts)
 }
 
 type CheckOldRefreshTokensCmd struct {
@@ -291,7 +336,10 @@ type CheckOldRefreshTokensCmd struct {
 	IncludeCurrent bool `help:"Also test the current refresh token after historical tokens."`
 }
 
-func (c *CheckOldRefreshTokensCmd) Run(cli *CLI, rt *Runtime) error {
+func (c *CheckOldRefreshTokensCmd) Run(ctx context.Context, cli *CLI, rt *Runtime) error {
+	if c.Limit < 0 {
+		return fmt.Errorf("limit must be zero or greater")
+	}
 	st, err := state.Load(cli.State)
 	if err != nil {
 		return err
@@ -308,11 +356,11 @@ func (c *CheckOldRefreshTokensCmd) Run(cli *CLI, rt *Runtime) error {
 		if c.Limit > 0 && tested >= c.Limit {
 			break
 		}
-		checks = append(checks, checkRefreshToken(context.Background(), st, idx, tok, rt.Client))
+		checks = append(checks, checkRefreshToken(ctx, st, idx, tok, rt.Client))
 		tested++
 	}
 	if c.IncludeCurrent && st.CurrentToken != nil && st.CurrentToken.RefreshToken != "" {
-		checks = append(checks, checkRefreshToken(context.Background(), st, -1, *st.CurrentToken, rt.Client))
+		checks = append(checks, checkRefreshToken(ctx, st, -1, *st.CurrentToken, rt.Client))
 	}
 	st.OldRefreshChecks = append(st.OldRefreshChecks, checks...)
 	if err := state.Save(cli.State, st); err != nil {
@@ -336,7 +384,7 @@ func (c *ShowCmd) Run(cli *CLI, rt *Runtime) error {
 		}
 		return report.JSON(rt.Stdout, redactedState(st))
 	}
-	report.StateSummary(rt.Stdout, st)
+	report.StateSummary(rt.Stdout, st, c.DumpSensitive)
 	return nil
 }
 
@@ -347,18 +395,21 @@ func main() {
 		kong.Description("Inspect MCP OAuth flows and test token rotation."),
 		kong.Bind(&cli),
 	)
-	ctx, err := parser.Parse(os.Args[1:])
+	kctx, err := parser.Parse(os.Args[1:])
 	parser.FatalIfErrorf(err)
+	runCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	kctx.BindTo(runCtx, (*context.Context)(nil))
 	logger := newLogger(os.Stderr, cli.LogLevel, cli.LogFormat)
 	rt := &Runtime{
 		Stdout:  os.Stdout,
 		Stderr:  os.Stderr,
 		Logger:  logger,
-		Client:  clientWithUserAgent(http.DefaultClient, app.UserAgent(version)),
+		Client:  clientWithUserAgent(&http.Client{Timeout: defaultHTTPTimeout}, app.UserAgent(version)),
 		Version: version,
 	}
-	err = ctx.Run(rt)
-	ctx.FatalIfErrorf(err)
+	err = kctx.Run(rt)
+	kctx.FatalIfErrorf(err)
 }
 
 type userAgentTransport struct {
@@ -440,11 +491,15 @@ func writeOutput(cli *CLI, w io.Writer, value any) error {
 	}
 	switch v := value.(type) {
 	case map[string]any:
-		for key, item := range v {
-			_, _ = fmt.Fprintf(w, "%s: %v\n", key, item)
+		for _, key := range slices.Sorted(maps.Keys(v)) {
+			if _, err := fmt.Fprintf(w, "%s: %v\n", key, v[key]); err != nil {
+				return err
+			}
 		}
 	default:
-		_, _ = fmt.Fprintln(w, value)
+		if _, err := fmt.Fprintln(w, value); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -465,23 +520,50 @@ func redactedToken(tok *state.TokenState) any {
 	}
 }
 
+func redactTokenCopy(tok state.TokenState) state.TokenState {
+	tok.AccessToken = state.Redacted(tok.AccessToken)
+	tok.RefreshToken = state.Redacted(tok.RefreshToken)
+	tok.Raw = nil
+	return tok
+}
+
 func redactedState(st *state.State) *state.State {
+	if st == nil {
+		return nil
+	}
 	cp := *st
 	if st.Client != nil {
 		client := *st.Client
 		if client.ClientSecret != "" {
 			client.ClientSecret = state.Redacted(client.ClientSecret)
 		}
+		if client.Registration != nil {
+			reg := *client.Registration
+			if reg.ClientSecret != "" {
+				reg.ClientSecret = state.Redacted(reg.ClientSecret)
+			}
+			client.Registration = &reg
+		}
 		cp.Client = &client
 	}
+	if st.Authorization != nil {
+		authz := *st.Authorization
+		if authz.Code != "" {
+			authz.Code = state.Redacted(authz.Code)
+		}
+		cp.Authorization = &authz
+	}
 	if st.CurrentToken != nil {
-		token := *st.CurrentToken
-		token.AccessToken = state.Redacted(token.AccessToken)
-		token.RefreshToken = state.Redacted(token.RefreshToken)
-		token.Raw = nil
+		token := redactTokenCopy(*st.CurrentToken)
 		cp.CurrentToken = &token
 	}
-	cp.PreviousTokens = nil
+	if len(st.PreviousTokens) > 0 {
+		prev := make([]state.TokenState, len(st.PreviousTokens))
+		for i, tok := range st.PreviousTokens {
+			prev[i] = redactTokenCopy(tok)
+		}
+		cp.PreviousTokens = prev
+	}
 	return &cp
 }
 

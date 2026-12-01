@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -32,7 +33,11 @@ func (h *StaticOAuthHandler) TokenSource(context.Context) (oauth2.TokenSource, e
 	return oauth2.StaticTokenSource(h.Token), nil
 }
 
-func (*StaticOAuthHandler) Authorize(context.Context, *http.Request, *http.Response) error {
+func (*StaticOAuthHandler) Authorize(_ context.Context, _ *http.Request, resp *http.Response) error {
+	if resp != nil && resp.Body != nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}
 	return ErrSavedTokenRejected
 }
 
@@ -103,23 +108,32 @@ func call(ctx context.Context, session *mcp.ClientSession, method string) (*Call
 		}
 		return &CallResult{Method: method, Summary: fmt.Sprintf("%d tools", len(tools)), Tools: tools}, nil
 	case "resources/list":
-		res, err := session.ListResources(ctx, nil)
-		if err != nil {
-			return nil, err
+		count := 0
+		for _, err := range session.Resources(ctx, nil) {
+			if err != nil {
+				return nil, err
+			}
+			count++
 		}
-		return &CallResult{Method: method, Summary: fmt.Sprintf("%d resources", len(res.Resources))}, nil
+		return &CallResult{Method: method, Summary: fmt.Sprintf("%d resources", count)}, nil
 	case "prompts/list":
-		res, err := session.ListPrompts(ctx, nil)
-		if err != nil {
-			return nil, err
+		count := 0
+		for _, err := range session.Prompts(ctx, nil) {
+			if err != nil {
+				return nil, err
+			}
+			count++
 		}
-		return &CallResult{Method: method, Summary: fmt.Sprintf("%d prompts", len(res.Prompts))}, nil
+		return &CallResult{Method: method, Summary: fmt.Sprintf("%d prompts", count)}, nil
 	default:
 		return nil, fmt.Errorf("unsupported MCP method %q", method)
 	}
 }
 
 func ServerInstructions(session *mcp.ClientSession) string {
+	if session == nil {
+		return ""
+	}
 	res := session.InitializeResult()
 	if res == nil {
 		return ""
@@ -139,17 +153,22 @@ func ListTools(ctx context.Context, session *mcp.ClientSession) ([]*mcp.Tool, er
 }
 
 func AppendCall(st *state.State, method string, res *CallResult, err error) {
+	if st == nil {
+		return
+	}
 	rec := state.CallRecord{Method: method, CreatedAt: time.Now().UTC()}
 	if err != nil {
 		rec.Error = err.Error()
 	} else {
 		rec.OK = true
-		rec.Summary = res.Summary
-		if method == "tools/list" {
-			state.SetTools(st, res.Tools)
-		}
-		if res.Instructions != "" {
-			state.SetServerInstructions(st, res.Instructions)
+		if res != nil {
+			rec.Summary = res.Summary
+			if method == "tools/list" {
+				state.SetTools(st, res.Tools)
+			}
+			if res.Instructions != "" {
+				state.SetServerInstructions(st, res.Instructions)
+			}
 		}
 	}
 	st.Calls = append(st.Calls, rec)
