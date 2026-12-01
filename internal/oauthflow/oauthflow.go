@@ -1,7 +1,6 @@
 package oauthflow
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -16,6 +15,7 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/auth"
@@ -23,6 +23,12 @@ import (
 	"golang.org/x/oauth2"
 
 	"github.com/wolfeidau/mcp-oauth-cli/internal/state"
+)
+
+const (
+	defaultHTTPTimeout    = 30 * time.Second
+	maxTokenResponseBytes = 1 << 20 // 1 MiB, matching golang.org/x/oauth2
+	maxErrorBodyBytes     = 1024    // 1 KiB cap for persisted error bodies
 )
 
 type DiscoverResult struct {
@@ -51,8 +57,12 @@ func Discover(ctx context.Context, serverURL string, client *http.Client) (*Disc
 	if serverURL == "" {
 		return nil, errors.New("server URL is required")
 	}
+	candidates, err := protectedResourceMetadataURLs("", serverURL)
+	if err != nil {
+		return nil, err
+	}
 	var lastErr error
-	for _, candidate := range protectedResourceMetadataURLs("", serverURL) {
+	for _, candidate := range candidates {
 		prm, err := oauthex.GetProtectedResourceMetadata(ctx, candidate.metadataURL, candidate.resourceURL, client)
 		if err != nil {
 			lastErr = err
@@ -129,17 +139,29 @@ func BuildAuthorizationHandler(ctx context.Context, st *state.State, opts Author
 	if err := st.RequireServer(); err != nil {
 		return nil, nil, err
 	}
-	if st.RedirectURL == "" {
-		st.RedirectURL = fmt.Sprintf("http://localhost:%d", opts.CallbackPort)
-	}
-	receiver, closeFn, err := newCodeReceiver(opts.CallbackPort, st, opts)
+	receiver, resolvedRedirectURL, closeFn, err := newCodeReceiver(opts.CallbackPort, st.RedirectURL, st, opts)
 	if err != nil {
 		return nil, nil, err
+	}
+	if st.RedirectURL == "" {
+		st.RedirectURL = resolvedRedirectURL
 	}
 	cfg := &auth.AuthorizationCodeHandlerConfig{
 		RedirectURL:              st.RedirectURL,
 		AuthorizationCodeFetcher: receiver.getAuthorizationCode,
+		RequestRefreshToken:      true,
 		Client:                   client,
+		NewTokenSource: func(tsCtx context.Context, oauthCfg *oauth2.Config, tok *oauth2.Token) (oauth2.TokenSource, error) {
+			if (st.Client == nil || st.Client.ClientID == "") && oauthCfg != nil && oauthCfg.ClientID != "" {
+				st.Client = &state.ClientState{
+					Mode:                    "dynamic",
+					ClientID:                oauthCfg.ClientID,
+					ClientSecret:            oauthCfg.ClientSecret,
+					TokenEndpointAuthMethod: tokenAuthMethodFromStyle(oauthCfg.Endpoint.AuthStyle, oauthCfg.ClientSecret),
+				}
+			}
+			return oauthCfg.TokenSource(tsCtx, tok), nil
+		},
 	}
 	if st.Client != nil && st.Client.ClientID != "" {
 		cfg.PreregisteredClient = &oauthex.ClientCredentials{ClientID: st.Client.ClientID}
@@ -165,7 +187,27 @@ func BuildAuthorizationHandler(ctx context.Context, st *state.State, opts Author
 	return handler, closeFn, nil
 }
 
+func tokenAuthMethodFromStyle(style oauth2.AuthStyle, clientSecret string) string {
+	switch style {
+	case oauth2.AuthStyleInHeader:
+		return "client_secret_basic"
+	case oauth2.AuthStyleInParams:
+		if clientSecret == "" {
+			return "none"
+		}
+		return "client_secret_post"
+	default:
+		if clientSecret == "" {
+			return "none"
+		}
+		return "client_secret_basic"
+	}
+}
+
 func TokenFromSource(ctx context.Context, handler auth.OAuthHandler) (*state.TokenState, error) {
+	if handler == nil {
+		return nil, errors.New("oauth handler is nil")
+	}
 	ts, err := handler.TokenSource(ctx)
 	if err != nil {
 		return nil, err
@@ -176,6 +218,9 @@ func TokenFromSource(ctx context.Context, handler auth.OAuthHandler) (*state.Tok
 	tok, err := ts.Token()
 	if err != nil {
 		return nil, err
+	}
+	if tok == nil {
+		return nil, errors.New("oauth token source returned nil token")
 	}
 	return tokenStateFromOAuth(tok, nil), nil
 }
@@ -194,6 +239,9 @@ func RefreshWithToken(ctx context.Context, st *state.State, refreshToken string,
 	if err := st.RequireAuthServer(); err != nil {
 		return nil, err
 	}
+	if st.Discovery.AuthServer.TokenEndpoint == "" {
+		return nil, errors.New("authorization server metadata is missing token_endpoint")
+	}
 	if err := st.RequireClient(); err != nil {
 		return nil, err
 	}
@@ -208,18 +256,18 @@ func RefreshWithToken(ctx context.Context, st *state.State, refreshToken string,
 	} else if st.Discovery.ServerURL != "" {
 		form.Set("resource", st.Discovery.ServerURL)
 	}
+	basicAuthHeader := prepareClientAuth(form, st.Client)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, st.Discovery.AuthServer.TokenEndpoint, strings.NewReader(form.Encode()))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
-	applyClientAuth(req, form, st.Client)
-	if req.Body == nil {
-		req.Body = io.NopCloser(strings.NewReader(form.Encode()))
+	if basicAuthHeader != "" {
+		req.Header.Set("Authorization", basicAuthHeader)
 	}
 	if client == nil {
-		client = http.DefaultClient
+		client = &http.Client{Timeout: defaultHTTPTimeout}
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -228,16 +276,32 @@ func RefreshWithToken(ctx context.Context, st *state.State, refreshToken string,
 	defer func() {
 		_ = resp.Body.Close()
 	}()
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxTokenResponseBytes+1))
 	if err != nil {
 		return nil, err
 	}
+	if len(body) > maxTokenResponseBytes {
+		return nil, fmt.Errorf("refresh response exceeded %d bytes", maxTokenResponseBytes)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, fmt.Errorf("refresh failed: status=%d body=%s", resp.StatusCode, string(body))
+		errBody := string(body)
+		if len(errBody) > maxErrorBodyBytes {
+			errBody = errBody[:maxErrorBodyBytes] + "...(truncated)"
+		}
+		return nil, fmt.Errorf("refresh failed: status=%d body=%s", resp.StatusCode, errBody)
 	}
 	var parsed tokenResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return nil, err
+	}
+	if parsed.Error != "" {
+		if parsed.ErrorDescription != "" {
+			return nil, fmt.Errorf("refresh failed: %s: %s", parsed.Error, parsed.ErrorDescription)
+		}
+		return nil, fmt.Errorf("refresh failed: %s", parsed.Error)
+	}
+	if parsed.AccessToken == "" {
+		return nil, errors.New("refresh response missing access_token")
 	}
 	tok := parsed.toTokenState(body)
 	if tok.RefreshToken == "" {
@@ -268,22 +332,37 @@ type metadataCandidate struct {
 	resourceURL string
 }
 
-func protectedResourceMetadataURLs(metadataURL, resourceURL string) []metadataCandidate {
+func protectedResourceMetadataURLs(metadataURL, resourceURL string) ([]metadataCandidate, error) {
 	var urls []metadataCandidate
 	if metadataURL != "" {
 		urls = append(urls, metadataCandidate{metadataURL: metadataURL, resourceURL: resourceURL})
 	}
 	ru, err := url.Parse(resourceURL)
 	if err != nil {
-		return urls
+		return nil, fmt.Errorf("invalid server URL %q: %w", resourceURL, err)
+	}
+	if ru.Scheme == "" || ru.Host == "" {
+		return nil, fmt.Errorf("invalid server URL %q: scheme and host are required", resourceURL)
 	}
 	mu := *ru
-	mu.Path = "/.well-known/oauth-protected-resource/" + strings.TrimLeft(ru.Path, "/")
-	urls = append(urls, metadataCandidate{metadataURL: mu.String(), resourceURL: resourceURL})
+	mu.RawPath = ""
+	mu.RawQuery = ""
+	mu.Fragment = ""
+
+	trimmedPath := strings.TrimLeft(ru.Path, "/")
+	if trimmedPath != "" {
+		mu.Path = "/.well-known/oauth-protected-resource/" + trimmedPath
+		urls = append(urls, metadataCandidate{metadataURL: mu.String(), resourceURL: resourceURL})
+	}
+
+	rootResource := *ru
+	rootResource.Path = ""
+	rootResource.RawPath = ""
+	rootResource.RawQuery = ""
+	rootResource.Fragment = ""
 	mu.Path = "/.well-known/oauth-protected-resource"
-	ru.Path = ""
-	urls = append(urls, metadataCandidate{metadataURL: mu.String(), resourceURL: ru.String()})
-	return urls
+	urls = append(urls, metadataCandidate{metadataURL: mu.String(), resourceURL: rootResource.String()})
+	return urls, nil
 }
 
 func fallbackAuthServerMetadata(issuer string) *oauthex.AuthServerMeta {
@@ -296,30 +375,55 @@ func fallbackAuthServerMetadata(issuer string) *oauthex.AuthServerMeta {
 }
 
 type codeReceiver struct {
-	authChan chan *auth.AuthorizationResult
-	errChan  chan error
-	server   *http.Server
-	st       *state.State
-	opts     AuthorizeOptions
+	callbackPath string
+	authChan     chan *auth.AuthorizationResult
+	errChan      chan error
+	once         sync.Once
+	server       *http.Server
+	st           *state.State
+	opts         AuthorizeOptions
 }
 
-func newCodeReceiver(port int, st *state.State, opts AuthorizeOptions) (*codeReceiver, func(), error) {
+func newCodeReceiver(port int, redirectURL string, st *state.State, opts AuthorizeOptions) (*codeReceiver, string, func(), error) {
+	callbackPath := "/"
+	if redirectURL != "" {
+		parsed, err := url.Parse(redirectURL)
+		if err != nil {
+			return nil, "", nil, fmt.Errorf("invalid redirect URL %q: %w", redirectURL, err)
+		}
+		if parsed.Path != "" {
+			callbackPath = parsed.Path
+		}
+	}
 	receiver := &codeReceiver{
-		authChan: make(chan *auth.AuthorizationResult, 1),
-		errChan:  make(chan error, 1),
-		st:       st,
-		opts:     opts,
+		callbackPath: callbackPath,
+		authChan:     make(chan *auth.AuthorizationResult, 1),
+		errChan:      make(chan error, 1),
+		st:           st,
+		opts:         opts,
 	}
 	listener, err := net.Listen("tcp", fmt.Sprintf("localhost:%d", port))
 	if err != nil {
-		return nil, nil, err
+		return nil, "", nil, err
+	}
+	boundAddr := listener.Addr().String()
+	if tcpAddr, ok := listener.Addr().(*net.TCPAddr); ok {
+		boundAddr = fmt.Sprintf("localhost:%d", tcpAddr.Port)
+	}
+	resolvedRedirectURL := redirectURL
+	if resolvedRedirectURL == "" {
+		resolvedRedirectURL = "http://" + boundAddr
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", receiver.handleRedirect)
-	receiver.server = &http.Server{Addr: fmt.Sprintf("localhost:%d", port), Handler: mux}
+	receiver.server = &http.Server{
+		Addr:              boundAddr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
 	go func() {
 		if err := receiver.server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			receiver.errChan <- err
+			receiver.deliverErr(err)
 		}
 	}()
 	closeFn := func() {
@@ -327,20 +431,58 @@ func newCodeReceiver(port int, st *state.State, opts AuthorizeOptions) (*codeRec
 		defer cancel()
 		_ = receiver.server.Shutdown(ctx)
 	}
-	return receiver, closeFn, nil
+	return receiver, resolvedRedirectURL, closeFn, nil
+}
+
+func (r *codeReceiver) deliverAuth(result *auth.AuthorizationResult) bool {
+	delivered := false
+	r.once.Do(func() {
+		r.authChan <- result
+		delivered = true
+	})
+	return delivered
+}
+
+func (r *codeReceiver) deliverErr(err error) bool {
+	delivered := false
+	r.once.Do(func() {
+		r.errChan <- err
+		delivered = true
+	})
+	return delivered
 }
 
 func (r *codeReceiver) handleRedirect(w http.ResponseWriter, req *http.Request) {
+	expectedPath := r.callbackPath
+	if expectedPath == "" {
+		expectedPath = "/"
+	}
+	if req.URL.Path != expectedPath {
+		http.NotFound(w, req)
+		return
+	}
+	query := req.URL.Query()
+	if errCode := query.Get("error"); errCode != "" {
+		errDesc := query.Get("error_description")
+		var authErr error
+		if errDesc != "" {
+			authErr = fmt.Errorf("authorization failed: %s: %s", errCode, errDesc)
+		} else {
+			authErr = fmt.Errorf("authorization failed: %s", errCode)
+		}
+		r.deliverErr(authErr)
+		http.Error(w, "Authorization failed. You can close this window.", http.StatusBadRequest)
+		return
+	}
 	result := &auth.AuthorizationResult{
-		Code:  req.URL.Query().Get("code"),
-		State: req.URL.Query().Get("state"),
+		Code:  query.Get("code"),
+		State: query.Get("state"),
+		Iss:   query.Get("iss"),
 	}
-	r.st.Authorization = &state.AuthorizationState{
-		Code:       result.Code,
-		State:      result.State,
-		ReceivedAt: time.Now().UTC(),
+	if !r.deliverAuth(result) {
+		_, _ = fmt.Fprint(w, "Authorization already completed. You can close this window.")
+		return
 	}
-	r.authChan <- result
 	_, _ = fmt.Fprint(w, "Authentication successful. You can close this window.")
 }
 
@@ -356,8 +498,11 @@ func (r *codeReceiver) getAuthorizationCode(ctx context.Context, args *auth.Auth
 	}
 	select {
 	case authRes := <-r.authChan:
-		if r.st.Authorization != nil {
-			r.st.Authorization.AuthURL = args.URL
+		r.st.Authorization = &state.AuthorizationState{
+			AuthURL:    args.URL,
+			Code:       authRes.Code,
+			State:      authRes.State,
+			ReceivedAt: time.Now().UTC(),
 		}
 		return authRes, nil
 	case err := <-r.errChan:
@@ -368,6 +513,13 @@ func (r *codeReceiver) getAuthorizationCode(ctx context.Context, args *auth.Auth
 }
 
 func openBrowser(rawURL string) error {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("invalid authorization URL: %w", err)
+	}
+	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return fmt.Errorf("refusing to open non-HTTP(S) URL scheme %q", parsed.Scheme)
+	}
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
@@ -381,11 +533,13 @@ func openBrowser(rawURL string) error {
 }
 
 type tokenResponse struct {
-	AccessToken  string `json:"access_token"`
-	TokenType    string `json:"token_type"`
-	RefreshToken string `json:"refresh_token"`
-	ExpiresIn    int64  `json:"expires_in"`
-	Scope        string `json:"scope"`
+	AccessToken      string `json:"access_token"`
+	TokenType        string `json:"token_type"`
+	RefreshToken     string `json:"refresh_token"`
+	ExpiresIn        int64  `json:"expires_in"`
+	Scope            string `json:"scope"`
+	Error            string `json:"error"`
+	ErrorDescription string `json:"error_description"`
 }
 
 func (r tokenResponse) toTokenState(raw []byte) *state.TokenState {
@@ -421,14 +575,14 @@ func tokenStateFromOAuth(tok *oauth2.Token, raw []byte) *state.TokenState {
 	}
 }
 
-func applyClientAuth(req *http.Request, form url.Values, client *state.ClientState) {
-	if client == nil {
-		req.Body = io.NopCloser(strings.NewReader(form.Encode()))
-		return
-	}
+func prepareClientAuth(form url.Values, client *state.ClientState) string {
 	method := client.TokenEndpointAuthMethod
 	if method == "" {
-		method = "client_secret_basic"
+		if client.ClientSecret == "" {
+			method = "none"
+		} else {
+			method = "client_secret_basic"
+		}
 	}
 	switch method {
 	case "client_secret_post", "none":
@@ -436,12 +590,10 @@ func applyClientAuth(req *http.Request, form url.Values, client *state.ClientSta
 		if method != "none" && client.ClientSecret != "" {
 			form.Set("client_secret", client.ClientSecret)
 		}
-		req.Body = io.NopCloser(strings.NewReader(form.Encode()))
-		req.ContentLength = int64(len(form.Encode()))
+		return ""
 	default:
-		req.SetBasicAuth(client.ClientID, client.ClientSecret)
-		body := form.Encode()
-		req.Body = io.NopCloser(bytes.NewBufferString(body))
-		req.ContentLength = int64(len(body))
+		// RFC 6749 Section 2.3.1 requires form-URL-encoding client credentials before base64.
+		encoded := url.QueryEscape(client.ClientID) + ":" + url.QueryEscape(client.ClientSecret)
+		return "Basic " + base64.StdEncoding.EncodeToString([]byte(encoded))
 	}
 }
