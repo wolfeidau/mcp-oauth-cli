@@ -31,7 +31,10 @@ func TokenSummary(w io.Writer, tok *state.TokenState, dumpSensitive bool) {
 	}
 }
 
-func StateSummary(w io.Writer, st *state.State) {
+func StateSummary(w io.Writer, st *state.State, dumpSensitive bool) {
+	if st == nil {
+		return
+	}
 	if st.Discovery != nil {
 		_, _ = fmt.Fprintf(w, "server: %s\n", st.Discovery.ServerURL)
 	}
@@ -48,7 +51,7 @@ func StateSummary(w io.Writer, st *state.State) {
 		_, _ = fmt.Fprintf(w, "client: %s (%s)\n", st.Client.ClientID, st.Client.Mode)
 	}
 	if st.CurrentToken != nil {
-		TokenSummary(w, st.CurrentToken, false)
+		TokenSummary(w, st.CurrentToken, dumpSensitive)
 	}
 }
 

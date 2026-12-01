@@ -180,45 +180,75 @@ func Save(path string, st *State) error {
 	if st == nil {
 		return errors.New("state is nil")
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(data, '\n'), 0o600)
+	tmp, err := os.CreateTemp(dir, ".state-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(append(data, '\n')); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func (s *State) RequireServer() error {
-	if s.Discovery == nil || s.Discovery.ServerURL == "" {
-		return errors.New("server URL is missing; run discover first or pass --server")
+	if s == nil || s.Discovery == nil || s.Discovery.ServerURL == "" {
+		return errors.New("server URL is missing; run discover first")
 	}
 	return nil
 }
 
 func (s *State) RequireAuthServer() error {
-	if s.Discovery == nil || s.Discovery.AuthServer == nil {
+	if s == nil || s.Discovery == nil || s.Discovery.AuthServer == nil {
 		return errors.New("authorization server metadata is missing; run discover first")
 	}
 	return nil
 }
 
 func (s *State) RequireClient() error {
-	if s.Client == nil || s.Client.ClientID == "" {
-		return errors.New("client registration is missing; run register first or pass client credentials")
+	if s == nil || s.Client == nil || s.Client.ClientID == "" {
+		return errors.New("client registration is missing; run register first")
 	}
 	return nil
 }
 
 func (s *State) RequireToken() error {
-	if s.CurrentToken == nil || s.CurrentToken.AccessToken == "" {
-		return errors.New("access token is missing; run authorize or token first")
+	if s == nil || s.CurrentToken == nil || s.CurrentToken.AccessToken == "" {
+		return errors.New("access token is missing; run authorize first")
 	}
 	return nil
 }
 
 func SetToken(st *State, tok TokenState) {
+	if st == nil {
+		return
+	}
 	tok.ReceivedAt = time.Now().UTC()
 	tok.AccessFingerprint = Fingerprint(tok.AccessToken)
 	tok.RefreshFingerprint = Fingerprint(tok.RefreshToken)
@@ -229,11 +259,17 @@ func SetToken(st *State, tok TokenState) {
 }
 
 func SetTools(st *State, tools []*mcp.Tool) {
+	if st == nil {
+		return
+	}
 	st.Tools = tools
 	st.ToolsListedAt = time.Now().UTC()
 }
 
 func SetServerInstructions(st *State, instructions string) {
+	if st == nil {
+		return
+	}
 	st.ServerInstructions = instructions
 	st.ServerInstructionsAt = time.Now().UTC()
 }

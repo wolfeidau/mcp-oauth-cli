@@ -2,6 +2,7 @@ package state
 
 import (
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -166,4 +167,53 @@ func TestSetServerInstructionsPersistsText(t *testing.T) {
 	if loaded.ServerInstructionsAt.IsZero() {
 		t.Fatal("ServerInstructionsAt was not populated")
 	}
+}
+
+func TestSaveTightensPermissionsAndLeavesNoTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	if err := os.WriteFile(path, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st := &State{}
+	SetToken(st, TokenState{AccessToken: "secret-access"})
+	if err := Save(path, st); err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o600 {
+		t.Fatalf("state file permissions = %o, want 0600", mode)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "state.json" {
+		t.Fatalf("unexpected files in state dir: %v", entries)
+	}
+}
+
+func TestNilStateGuards(t *testing.T) {
+	var st *State
+	if err := st.RequireServer(); err == nil {
+		t.Fatal("RequireServer on nil state should error")
+	}
+	if err := st.RequireAuthServer(); err == nil {
+		t.Fatal("RequireAuthServer on nil state should error")
+	}
+	if err := st.RequireClient(); err == nil {
+		t.Fatal("RequireClient on nil state should error")
+	}
+	if err := st.RequireToken(); err == nil {
+		t.Fatal("RequireToken on nil state should error")
+	}
+	SetToken(nil, TokenState{AccessToken: "x"})
+	SetTools(nil, nil)
+	SetServerInstructions(nil, "x")
 }
