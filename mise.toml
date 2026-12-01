@@ -3,5 +3,12 @@ experimental = true
 lockfile = true
 
 [tools]
-go = "1.26.4"
-golangci-lint = "2.12.2"
+go = "1.27.4"
+golangci-lint = "2.15.0"
+shellcheck = "0.11.0"
+
+[tasks."check:tidy"]
+run = "go mod tidy -diff"
+
+[tasks."check:lint"]
+run = ["golangci-lint run --timeout 3m", "shellcheck .buildkite/plugins/*/hooks/*"]

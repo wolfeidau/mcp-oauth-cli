@@ -21,7 +21,7 @@ func TestClientWithUserAgentAddsHeader(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if got != "mcp-oauth-cli/9.9.9" {
 		t.Fatalf("User-Agent = %q, want %q", got, "mcp-oauth-cli/9.9.9")
@@ -45,7 +45,7 @@ func TestClientWithUserAgentPreservesExplicitHeader(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if got != "custom-client/1.2.3" {
 		t.Fatalf("User-Agent = %q, want %q", got, "custom-client/1.2.3")
