@@ -65,7 +65,10 @@ type DiscoverCmd struct {
 }
 
 func (c *DiscoverCmd) Run(ctx context.Context, cli *CLI, rt *Runtime) error {
-	path := statePath(cli, c.Out)
+	path := cli.State
+	if c.Out != "" {
+		path = c.Out
+	}
 	st, err := state.Load(path)
 	if err != nil {
 		return err
@@ -126,7 +129,7 @@ func (c *RegisterCmd) Run(ctx context.Context, cli *CLI, rt *Runtime) error {
 		"has_client_secret":     st.Client.ClientSecret != "",
 		"token_endpoint_auth":   st.Client.TokenEndpointAuthMethod,
 		"redirect_url":          st.RedirectURL,
-		"registration_endpoint": valueOrEmpty(st.Discovery.AuthServer, func() string { return st.Discovery.AuthServer.RegistrationEndpoint }),
+		"registration_endpoint": strings.TrimSpace(st.Discovery.AuthServer.RegistrationEndpoint),
 	})
 }
 
@@ -141,7 +144,7 @@ func (c *AuthorizeCmd) Run(ctx context.Context, cli *CLI, rt *Runtime) error {
 	if err != nil {
 		return err
 	}
-	handler, closeFn, err := oauthflow.BuildAuthorizationHandler(ctx, st, oauthflow.AuthorizeOptions{
+	handler, closeFn, err := oauthflow.BuildAuthorizationHandler(st, oauthflow.AuthorizeOptions{
 		CallbackPort: c.CallbackPort,
 		OpenBrowser:  c.Open,
 		Out:          rt.stderr(),
@@ -156,7 +159,9 @@ func (c *AuthorizeCmd) Run(ctx context.Context, cli *CLI, rt *Runtime) error {
 		return err
 	}
 	defer func() {
-		_ = session.Close()
+		if closeErr := session.Close(); closeErr != nil && rt.Logger != nil {
+			rt.Logger.Debug("failed to close MCP session", slog.String("error", closeErr.Error()))
+		}
 	}()
 	tools, err := mcptest.ListTools(ctx, session)
 	if err != nil {
@@ -426,7 +431,6 @@ func (t userAgentTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		return base.RoundTrip(req)
 	}
 	cloned := req.Clone(req.Context())
-	cloned.Header = req.Header.Clone()
 	cloned.Header.Set("User-Agent", t.userAgent)
 	return base.RoundTrip(cloned)
 }
@@ -478,26 +482,12 @@ func newLogger(w io.Writer, level, format string) *slog.Logger {
 	return slog.New(slog.NewTextHandler(w, opts))
 }
 
-func statePath(cli *CLI, override string) string {
-	if override != "" {
-		return override
-	}
-	return cli.State
-}
-
-func writeOutput(cli *CLI, w io.Writer, value any) error {
+func writeOutput(cli *CLI, w io.Writer, value map[string]any) error {
 	if cli.Format == "json" {
 		return report.JSON(w, value)
 	}
-	switch v := value.(type) {
-	case map[string]any:
-		for _, key := range slices.Sorted(maps.Keys(v)) {
-			if _, err := fmt.Fprintf(w, "%s: %v\n", key, v[key]); err != nil {
-				return err
-			}
-		}
-	default:
-		if _, err := fmt.Fprintln(w, value); err != nil {
+	for _, key := range slices.Sorted(maps.Keys(value)) {
+		if _, err := fmt.Fprintf(w, "%s: %v\n", key, value[key]); err != nil {
 			return err
 		}
 	}
@@ -592,11 +582,4 @@ func tokenRefreshFingerprint(tok state.TokenState) string {
 		return tok.RefreshFingerprint
 	}
 	return state.Fingerprint(tok.RefreshToken)
-}
-
-func valueOrEmpty[T any](value *T, fn func() string) string {
-	if value == nil {
-		return ""
-	}
-	return strings.TrimSpace(fn())
 }

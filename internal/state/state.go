@@ -32,61 +32,6 @@ type State struct {
 	OldRefreshChecks     []OldRefreshTokenCheck `json:"old_refresh_checks,omitempty"`
 }
 
-type legacyState struct {
-	RedirectURL          string                  `json:"redirect_url,omitempty"`
-	Discovery            *DiscoveryState         `json:"discovery,omitempty"`
-	ServerURL            string                  `json:"server_url,omitempty"`
-	Protected            *ProtectedResourceState `json:"protected_resource,omitempty"`
-	AuthServer           *oauthex.AuthServerMeta `json:"auth_server,omitempty"`
-	Client               *ClientState            `json:"client,omitempty"`
-	Authorization        *AuthorizationState     `json:"authorization,omitempty"`
-	CurrentToken         *TokenState             `json:"current_token,omitempty"`
-	Token                *TokenState             `json:"token,omitempty"`
-	PreviousTokens       []TokenState            `json:"previous_tokens,omitempty"`
-	TokenHistory         []TokenState            `json:"token_history,omitempty"`
-	Tools                []*mcp.Tool             `json:"tools,omitempty"`
-	ToolsListedAt        time.Time               `json:"tools_listed_at,omitempty"`
-	ServerInstructions   string                  `json:"server_instructions,omitempty"`
-	ServerInstructionsAt time.Time               `json:"server_instructions_at,omitempty"`
-	Calls                []CallRecord            `json:"calls,omitempty"`
-	RotationAttempts     []RotationAttempt       `json:"rotation_attempts,omitempty"`
-	OldRefreshChecks     []OldRefreshTokenCheck  `json:"old_refresh_checks,omitempty"`
-}
-
-func (s *State) UnmarshalJSON(data []byte) error {
-	var legacy legacyState
-	if err := json.Unmarshal(data, &legacy); err != nil {
-		return err
-	}
-	s.RedirectURL = legacy.RedirectURL
-	s.Discovery = legacy.Discovery
-	if s.Discovery == nil && (legacy.ServerURL != "" || legacy.Protected != nil || legacy.AuthServer != nil) {
-		s.Discovery = &DiscoveryState{
-			ServerURL:  legacy.ServerURL,
-			Protected:  legacy.Protected,
-			AuthServer: legacy.AuthServer,
-		}
-	}
-	s.Client = legacy.Client
-	s.Authorization = legacy.Authorization
-	s.CurrentToken = legacy.CurrentToken
-	if s.CurrentToken == nil {
-		s.CurrentToken = legacy.Token
-	}
-	s.PreviousTokens = legacy.PreviousTokens
-	if len(s.PreviousTokens) == 0 {
-		s.PreviousTokens = legacy.TokenHistory
-	}
-	s.Tools = legacy.Tools
-	s.ToolsListedAt = legacy.ToolsListedAt
-	s.ServerInstructions = legacy.ServerInstructions
-	s.ServerInstructionsAt = legacy.ServerInstructionsAt
-	s.Calls = legacy.Calls
-	s.RotationAttempts = legacy.RotationAttempts
-	s.OldRefreshChecks = legacy.OldRefreshChecks
-	return nil
-}
-
 type DiscoveryState struct {
 	ServerURL  string                  `json:"server_url,omitempty"`
 	Protected  *ProtectedResourceState `json:"protected_resource,omitempty"`
