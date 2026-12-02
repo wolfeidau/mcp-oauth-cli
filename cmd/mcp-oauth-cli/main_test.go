@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alecthomas/kong"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
 
@@ -261,6 +262,49 @@ func TestKongContextBindingInvokesCommand(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "No token saved.") {
 		t.Fatalf("unexpected token output: %q", out.String())
+	}
+}
+
+func TestVersionFlag(t *testing.T) {
+	type exitSentinel struct{ code int }
+
+	var (
+		cli      CLI
+		out      bytes.Buffer
+		exitCode = -1
+	)
+	parser, err := newParser(&cli,
+		kong.Writers(&out, &out),
+		kong.Exit(func(code int) { panic(exitSentinel{code: code}) }),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		defer func() {
+			r := recover()
+			if r == nil {
+				return
+			}
+			s, ok := r.(exitSentinel)
+			if !ok {
+				panic(r)
+			}
+			exitCode = s.code
+		}()
+		_, err = parser.Parse([]string{"--version"})
+	}()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exitCode != 0 {
+		t.Fatalf("exitCode = %d, want 0", exitCode)
+	}
+	if got, want := strings.TrimSpace(out.String()), versionString(version, commit, date); got != want {
+		t.Fatalf("version output = %q, want %q", got, want)
+	}
+	if got := versionString("", "", ""); got != "dev (none, unknown)" {
+		t.Fatalf("versionString defaults = %q, want %q", got, "dev (none, unknown)")
 	}
 }
 

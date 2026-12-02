@@ -11,18 +11,61 @@ It uses:
 
 ## Install
 
-From this repository:
+Install a prebuilt release binary (macOS arm64/amd64, Linux amd64/arm64) with [install.sh](install.sh). The script verifies SHA-256 checksums, plus GitHub Release attestations when `gh` is available and keyless SLSA v1 provenance when `cosign` is available:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/wolfeidau/mcp-oauth-cli/main/install.sh | sh
+```
+
+Or install a tagged release with Go 1.27+:
+
+```sh
+go install github.com/wolfeidau/mcp-oauth-cli/cmd/mcp-oauth-cli@<version>
+```
+
+<details>
+<summary>Pin a release, build from source, or verify release assets manually</summary>
+
+Pin a specific version or install prefix:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/wolfeidau/mcp-oauth-cli/main/install.sh | sh -s -- --version v0.1.0 --prefix ~/.local
+```
+
+Build from source:
+
+```sh
+git clone https://github.com/wolfeidau/mcp-oauth-cli.git
+cd mcp-oauth-cli
+go build -o mcp-oauth-cli ./cmd/mcp-oauth-cli
+./mcp-oauth-cli --help
+```
+
+Or run directly from this repository:
 
 ```sh
 go run ./cmd/mcp-oauth-cli --help
 ```
 
-Or build a local binary:
+Verify a downloaded release archive manually (each release publishes `.tar.gz`, `.sha256`, `.sbom.json`, and `.sigstore.json` signed by `https://buildkite.com/wolfeidauci/mcp-oauth-cli-release`):
 
 ```sh
-go build -o mcp-oauth-cli ./cmd/mcp-oauth-cli
-./mcp-oauth-cli --help
+# 1. Verify SHA-256 checksum (use shasum -a 256 on macOS)
+diff -u <(sha256sum mcp-oauth-cli_linux_amd64.tar.gz | cut -d' ' -f1) mcp-oauth-cli_linux_amd64.tar.gz.sha256
+
+# 2. Verify immutable GitHub Release asset attestation
+gh release verify-asset v0.1.0 mcp-oauth-cli_linux_amd64.tar.gz --repo wolfeidau/mcp-oauth-cli
+
+# 3. Verify keyless SLSA v1 provenance via Sigstore/Cosign
+cosign verify-blob-attestation \
+  --bundle mcp-oauth-cli_linux_amd64.tar.gz.sigstore.json \
+  --type slsaprovenance1 \
+  --certificate-oidc-issuer https://agent.buildkite.com \
+  --certificate-identity https://buildkite.com/wolfeidauci/mcp-oauth-cli-release \
+  mcp-oauth-cli_linux_amd64.tar.gz
 ```
+
+</details>
 
 ## State And Secrets
 
@@ -336,7 +379,7 @@ go run ./cmd/mcp-oauth-cli --state "$STATE" rotate --iterations 3
 
 ## Development
 
-Toolchain versions (`go`, `golangci-lint`, and `shellcheck`) are pinned in `mise.toml` and `mise.lock`. Install them with:
+Toolchain versions (`go`, `golangci-lint`, `goreleaser`, `cosign`, `gh`, `shellcheck`, and `syft`) are pinned in `mise.toml` and `mise.lock`. Install them with:
 
 ```sh
 mise install
@@ -368,7 +411,7 @@ mise run check:tidy
 mise run check:lint
 ```
 
-CI (`.buildkite/pipeline.yml`) runs `mise run check:tidy`, `mise run check:lint` (`golangci-lint` and `shellcheck`), `make build`, and `go test -race -count=1` with coverage artifacts on pushes and pull requests.
+CI (`.buildkite/pipeline.yml`) runs `mise run check:tidy`, `mise run check:lint` (`golangci-lint` and `shellcheck`), `make build`, `go test -race -count=1` with coverage artifacts, and a `goreleaser release --snapshot --clean` build on pushes and pull requests. Tagged `v*` releases are built, attested, and published by `.buildkite/pipeline.release.yml`.
 
 ## Current Scope
 

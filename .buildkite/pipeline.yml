@@ -34,3 +34,19 @@ steps:
               tparse-version: v0.18.0
           - ./.buildkite/plugins/go-cache:
               name: go_test
+
+  - group: ":package: build"
+    key: build
+    steps:
+      - label: ":goreleaser: snapshot"
+        agents:
+          queue: linux-small
+        retry:
+          automatic:
+            - exit_status: 75
+              limit: 2
+        command: goreleaser release --snapshot --clean
+        plugins:
+          - ./.buildkite/plugins/mise-cache: ~
+          - ./.buildkite/plugins/go-cache:
+              name: go_build
