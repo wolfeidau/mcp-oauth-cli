@@ -2,7 +2,7 @@
 
 BINARY := mcp-oauth-cli
 BIN := $(BINARY)
-VERSION ?= 0.1.0
+VERSION ?= dev
 LDFLAGS := -X main.version=$(VERSION)
 
 .PHONY: help build fmt lint tidy test
@@ -18,7 +18,7 @@ fmt: ## Format Go files and organize imports.
 
 lint: ## Run golangci-lint and shellcheck.
 	golangci-lint run --timeout 3m
-	shellcheck .buildkite/plugins/*/hooks/*
+	shellcheck install.sh .buildkite/plugins/*/hooks/*
 
 tidy: ## Check that go.mod and go.sum are tidy.
 	go mod tidy -diff

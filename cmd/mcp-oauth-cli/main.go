@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -21,13 +22,18 @@ import (
 
 const defaultHTTPTimeout = 30 * time.Second
 
-var version = "0.1.0"
+var (
+	version = "dev"
+	commit  = "none"
+	date    = "unknown"
+)
 
 type CLI struct {
-	LogLevel  string `enum:"debug,info,warn,error" default:"info" help:"Log level."`
-	LogFormat string `enum:"text,json" default:"text" help:"Log format."`
-	State     string `type:"path" default:"${default_state}" help:"Path to the saved inspection state."`
-	Format    string `enum:"text,json" default:"text" help:"Command output format."`
+	Version   kong.VersionFlag `name:"version" help:"Print version and exit."`
+	LogLevel  string           `enum:"debug,info,warn,error" default:"info" help:"Log level."`
+	LogFormat string           `enum:"text,json" default:"text" help:"Log format."`
+	State     string           `type:"path" default:"${default_state}" help:"Path to the saved inspection state."`
+	Format    string           `enum:"text,json" default:"text" help:"Command output format."`
 
 	Discover              DiscoverCmd              `cmd:"" help:"Discover MCP OAuth metadata."`
 	Register              RegisterCmd              `cmd:"" help:"Register or save OAuth client credentials."`
@@ -65,21 +71,37 @@ func (rt *Runtime) mcpClient() *mcptest.Client {
 	}
 }
 
+func versionString(version, commit, date string) string {
+	if version == "" {
+		version = "dev"
+	}
+	if commit == "" {
+		commit = "none"
+	}
+	if date == "" {
+		date = "unknown"
+	}
+	return fmt.Sprintf("%s (%s, %s)", version, commit, date)
+}
+
 func cliVars() kong.Vars {
 	return kong.Vars{
+		"version":               versionString(version, commit, date),
 		"default_state":         state.DefaultPath,
 		"default_client_name":   app.Name,
 		"default_callback_port": strconv.Itoa(oauthflow.DefaultCallbackPort),
 	}
 }
 
-func newParser(cli *CLI) (*kong.Kong, error) {
-	return kong.New(cli,
+func newParser(cli *CLI, opts ...kong.Option) (*kong.Kong, error) {
+	baseOpts := []kong.Option{
 		kong.Name(app.Name),
 		kong.Description("Inspect MCP OAuth flows and test token rotation."),
 		cliVars(),
 		kong.Bind(cli),
-	)
+	}
+	baseOpts = append(baseOpts, opts...)
+	return kong.New(cli, baseOpts...)
 }
 
 func main() {
