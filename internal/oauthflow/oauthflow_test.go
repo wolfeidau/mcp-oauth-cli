@@ -3,10 +3,13 @@ package oauthflow
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 
@@ -341,5 +344,238 @@ func TestTokenAuthMethodFromStyle(t *testing.T) {
 	}
 	if got := tokenAuthMethodFromStyle(oauth2.AuthStyleAutoDetect, "sec"); got != "client_secret_basic" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+func TestDiscoverFallbackAndErrors(t *testing.T) {
+	if _, err := Discover(context.Background(), "", nil); err == nil {
+		t.Fatal("expected error for empty server URL")
+	}
+
+	// Path-scoped PRM returns 404; root PRM succeeds; auth server metadata returns 404 -> fallback endpoints.
+	client := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.String() {
+			case "https://mcp.example.com/.well-known/oauth-protected-resource/mcp":
+				return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("not found"))}, nil
+			case "https://mcp.example.com/.well-known/oauth-protected-resource":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"resource":"https://mcp.example.com","authorization_servers":["https://auth.example.com/"]}`)),
+				}, nil
+			default:
+				return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("not found"))}, nil
+			}
+		}),
+	}
+
+	res, err := Discover(context.Background(), "https://mcp.example.com/mcp", client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.MetadataURL != "https://mcp.example.com/.well-known/oauth-protected-resource" {
+		t.Fatalf("MetadataURL = %q", res.MetadataURL)
+	}
+	if res.AuthServer == nil || res.AuthServer.TokenEndpoint != "https://auth.example.com/token" {
+		t.Fatalf("fallback AuthServer = %#v", res.AuthServer)
+	}
+
+	// Empty authorization_servers must fail.
+	noASClient := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"resource":"https://mcp.example.com","authorization_servers":[]}`)),
+			}, nil
+		}),
+	}
+	if _, err := Discover(context.Background(), "https://mcp.example.com", noASClient); err == nil {
+		t.Fatal("expected error when authorization_servers is empty")
+	}
+}
+
+func TestRegisterPreregisteredAndDynamic(t *testing.T) {
+	if err := Register(context.Background(), &state.State{}, RegisterOptions{}, nil); err == nil {
+		t.Fatal("expected error when auth server metadata is missing")
+	}
+
+	st := &state.State{
+		Discovery: &state.DiscoveryState{
+			AuthServer: &oauthex.AuthServerMeta{Issuer: "https://auth.example.com"},
+		},
+	}
+	if err := Register(context.Background(), st, RegisterOptions{
+		ClientID:                "pre-id",
+		ClientSecret:            "pre-secret",
+		TokenEndpointAuthMethod: "client_secret_post",
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if st.RedirectURL != "http://localhost:3142" {
+		t.Fatalf("default RedirectURL = %q", st.RedirectURL)
+	}
+	if st.Client == nil || st.Client.Mode != "preregistered" || st.Client.ClientID != "pre-id" {
+		t.Fatalf("unexpected preregistered client: %#v", st.Client)
+	}
+
+	// Dynamic registration without registration_endpoint must fail with --client-id guidance.
+	stNoReg := &state.State{
+		Discovery: &state.DiscoveryState{
+			AuthServer: &oauthex.AuthServerMeta{Issuer: "https://auth.example.com"},
+		},
+	}
+	if err := Register(context.Background(), stNoReg, RegisterOptions{}, nil); err == nil || !strings.Contains(err.Error(), "--client-id") {
+		t.Fatalf("missing registration_endpoint error = %v, want substring %q", err, "--client-id")
+	}
+
+	// Dynamic registration succeeds and records client state.
+	var gotBody oauthex.ClientRegistrationMetadata
+	dynClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if err := json.NewDecoder(req.Body).Decode(&gotBody); err != nil {
+				t.Fatal(err)
+			}
+			return &http.Response{
+				StatusCode: http.StatusCreated,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"client_id":"dyn-id","client_secret":"dyn-sec","token_endpoint_auth_method":"client_secret_basic","redirect_uris":["http://localhost:4000"]}`)),
+			}, nil
+		}),
+	}
+	stDyn := &state.State{
+		Discovery: &state.DiscoveryState{
+			AuthServer: &oauthex.AuthServerMeta{
+				Issuer:               "https://auth.example.com",
+				RegistrationEndpoint: "https://auth.example.com/register",
+			},
+		},
+	}
+	if err := Register(context.Background(), stDyn, RegisterOptions{
+		RedirectURL: "http://localhost:4000",
+		Scopes:      []string{"mcp:read", "offline_access"},
+	}, dynClient); err != nil {
+		t.Fatal(err)
+	}
+	if gotBody.ClientName != "mcp-oauth-cli" || gotBody.Scope != "mcp:read offline_access" || !slices.Equal(gotBody.RedirectURIs, []string{"http://localhost:4000"}) {
+		t.Fatalf("unexpected DCR payload: %#v", gotBody)
+	}
+	if stDyn.Client == nil ||
+		stDyn.Client.Mode != "dynamic" ||
+		stDyn.Client.ClientID != "dyn-id" ||
+		stDyn.Client.ClientSecret != "dyn-sec" ||
+		stDyn.Client.TokenEndpointAuthMethod != "client_secret_basic" ||
+		stDyn.Client.Registration == nil ||
+		stDyn.Client.Registration.ClientID != "dyn-id" {
+		t.Fatalf("unexpected dynamic client state: %#v", stDyn.Client)
+	}
+}
+
+func TestVerifyPKCES256(t *testing.T) {
+	if VerifyPKCES256(nil) {
+		t.Fatal("nil metadata should return false")
+	}
+	if VerifyPKCES256(&oauthex.AuthServerMeta{CodeChallengeMethodsSupported: []string{"plain"}}) {
+		t.Fatal("plain only should return false")
+	}
+	if !VerifyPKCES256(&oauthex.AuthServerMeta{CodeChallengeMethodsSupported: []string{"plain", "s256"}}) {
+		t.Fatal("case-insensitive s256 should return true")
+	}
+}
+
+func TestRefreshAndResourceIndicator(t *testing.T) {
+	if resourceIndicator(nil) != "" {
+		t.Fatal("nil state resourceIndicator should be empty")
+	}
+	st := &state.State{
+		Discovery: &state.DiscoveryState{
+			ServerURL: "https://mcp.example.com/mcp",
+			Protected: &state.ProtectedResourceState{
+				Metadata: &oauthex.ProtectedResourceMetadata{Resource: "https://mcp.example.com/resource"},
+			},
+			AuthServer: &oauthex.AuthServerMeta{TokenEndpoint: "https://auth.example.com/token"},
+		},
+		Client: &state.ClientState{ClientID: "c1", TokenEndpointAuthMethod: "none"},
+	}
+	if got := resourceIndicator(st); got != "https://mcp.example.com/resource" {
+		t.Fatalf("resourceIndicator = %q", got)
+	}
+	if _, err := Refresh(context.Background(), st, nil); err == nil {
+		t.Fatal("expected error when current token is missing")
+	}
+	st.CurrentToken = &state.TokenState{AccessToken: "a1"}
+	if _, err := Refresh(context.Background(), st, nil); err == nil {
+		t.Fatal("expected error when refresh token is missing")
+	}
+	st.CurrentToken.RefreshToken = "r1"
+	httpClient := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"access_token":"a2","refresh_token":"r2","token_type":"Bearer","expires_in":120}`)),
+			}, nil
+		}),
+	}
+	tok, err := Refresh(context.Background(), st, httpClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tok.AccessToken != "a2" || tok.RefreshToken != "r2" || tok.Expiry.IsZero() {
+		t.Fatalf("unexpected refreshed token: %#v", tok)
+	}
+}
+
+type staticHandler struct {
+	tok *oauth2.Token
+	err error
+}
+
+func (h staticHandler) TokenSource(context.Context) (oauth2.TokenSource, error) {
+	if h.err != nil {
+		return nil, h.err
+	}
+	if h.tok == nil {
+		return nil, nil
+	}
+	return oauth2.StaticTokenSource(h.tok), nil
+}
+
+func (staticHandler) Authorize(context.Context, *http.Request, *http.Response) error {
+	return nil
+}
+
+func TestTokenFromSourceSuccessAndErrors(t *testing.T) {
+	if _, err := TokenFromSource(context.Background(), staticHandler{err: errors.New("ts err")}); err == nil {
+		t.Fatal("expected TokenSource error")
+	}
+	if _, err := TokenFromSource(context.Background(), staticHandler{}); err == nil {
+		t.Fatal("expected nil TokenSource error")
+	}
+	tok := (&oauth2.Token{
+		AccessToken:  "acc-1",
+		RefreshToken: "ref-1",
+		TokenType:    "Bearer",
+	}).WithExtra(map[string]any{"scope": "mcp:read"})
+
+	got, err := TokenFromSource(context.Background(), staticHandler{tok: tok})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.AccessToken != "acc-1" || got.RefreshToken != "ref-1" || got.Scope != "mcp:read" || len(got.Raw) == 0 {
+		t.Fatalf("unexpected TokenState: %#v", got)
+	}
+}
+
+func TestCodeReceiverContextCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	receiver := &codeReceiver{
+		authChan: make(chan *auth.AuthorizationResult, 1),
+		errChan:  make(chan error, 1),
+		st:       &state.State{},
+	}
+	if _, err := receiver.getAuthorizationCode(ctx, &auth.AuthorizationArgs{URL: "https://auth.example.com/auth"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
 	}
 }

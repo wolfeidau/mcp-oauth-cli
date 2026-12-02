@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/modelcontextprotocol/go-sdk/oauthex"
 )
 
 func TestFingerprint(t *testing.T) {
@@ -183,4 +184,103 @@ func TestNilStateGuards(t *testing.T) {
 	SetToken(nil, TokenState{AccessToken: "x"})
 	SetTools(nil, nil)
 	SetServerInstructions(nil, "x")
+}
+
+func TestLoadAndSaveEdgeCases(t *testing.T) {
+	missingPath := filepath.Join(t.TempDir(), "does-not-exist.json")
+	st, err := Load(missingPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st == nil || st.Discovery != nil || st.CurrentToken != nil {
+		t.Fatalf("expected empty state for missing file, got %#v", st)
+	}
+
+	badPath := filepath.Join(t.TempDir(), "bad.json")
+	if err := os.WriteFile(badPath, []byte("{not-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(badPath); err == nil {
+		t.Fatal("expected error loading invalid JSON")
+	}
+
+	if err := Save(filepath.Join(t.TempDir(), "nil.json"), nil); err == nil {
+		t.Fatal("expected error saving nil state")
+	}
+}
+
+func TestRequireMethods(t *testing.T) {
+	empty := &State{}
+	if err := empty.RequireServer(); err == nil {
+		t.Fatal("expected RequireServer error on empty state")
+	}
+	if err := empty.RequireAuthServer(); err == nil {
+		t.Fatal("expected RequireAuthServer error on empty state")
+	}
+	if err := empty.RequireClient(); err == nil {
+		t.Fatal("expected RequireClient error on empty state")
+	}
+	if err := empty.RequireToken(); err == nil {
+		t.Fatal("expected RequireToken error on empty state")
+	}
+
+	populated := &State{
+		Discovery: &DiscoveryState{
+			ServerURL:  "https://mcp.example.com/mcp",
+			AuthServer: &oauthex.AuthServerMeta{Issuer: "https://auth.example.com"},
+		},
+		Client:       &ClientState{ClientID: "c1"},
+		CurrentToken: &TokenState{AccessToken: "a1"},
+	}
+	if err := populated.RequireServer(); err != nil {
+		t.Fatal(err)
+	}
+	if err := populated.RequireAuthServer(); err != nil {
+		t.Fatal(err)
+	}
+	if err := populated.RequireClient(); err != nil {
+		t.Fatal(err)
+	}
+	if err := populated.RequireToken(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEffectiveFingerprintsAndRedaction(t *testing.T) {
+	if Fingerprint("") != "" || Redacted("") != "" {
+		t.Fatal("empty secret should produce empty fingerprint and redaction")
+	}
+	var nilTok *TokenState
+	if nilTok.EffectiveAccessFingerprint() != "" || nilTok.EffectiveRefreshFingerprint() != "" {
+		t.Fatal("nil token should return empty fingerprints")
+	}
+	if RedactToken(nil) != nil || RedactState(nil) != nil {
+		t.Fatal("redacting nil should return nil")
+	}
+
+	fallback := &TokenState{AccessToken: "a-raw", RefreshToken: "r-raw"}
+	if got := fallback.EffectiveAccessFingerprint(); got != Fingerprint("a-raw") {
+		t.Fatalf("EffectiveAccessFingerprint = %q, want %q", got, Fingerprint("a-raw"))
+	}
+	if got := fallback.EffectiveRefreshFingerprint(); got != Fingerprint("r-raw") {
+		t.Fatalf("EffectiveRefreshFingerprint = %q, want %q", got, Fingerprint("r-raw"))
+	}
+
+	stored := &TokenState{
+		AccessToken:        "a-raw",
+		RefreshToken:       "r-raw",
+		AccessFingerprint:  "stored-a",
+		RefreshFingerprint: "stored-r",
+		Raw:                json.RawMessage(`{"access_token":"a-raw"}`),
+	}
+	if stored.EffectiveAccessFingerprint() != "stored-a" || stored.EffectiveRefreshFingerprint() != "stored-r" {
+		t.Fatal("stored fingerprints should take precedence")
+	}
+	redacted := RedactToken(stored)
+	if redacted.AccessToken != Redacted("a-raw") || redacted.RefreshToken != Redacted("r-raw") || redacted.Raw != nil {
+		t.Fatalf("unexpected RedactToken result: %#v", redacted)
+	}
+	if stored.AccessToken != "a-raw" || stored.Raw == nil {
+		t.Fatal("RedactToken mutated input token")
+	}
 }
