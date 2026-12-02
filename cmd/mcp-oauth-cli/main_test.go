@@ -19,6 +19,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
 
 	"github.com/wolfeidau/mcp-oauth-cli/internal/mcptest"
+	"github.com/wolfeidau/mcp-oauth-cli/internal/secretstore"
 	"github.com/wolfeidau/mcp-oauth-cli/internal/state"
 )
 
@@ -364,12 +365,14 @@ func TestCallCmdSavesProactivelyRotatedTokenWhenRetryRefreshFails(t *testing.T) 
 		}),
 	}
 
+	store := secretstore.NewMemoryStore()
 	rt := &Runtime{
-		Stdout:  io.Discard,
-		Stderr:  io.Discard,
-		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
-		Client:  client,
-		Version: "test",
+		Stdout:      io.Discard,
+		Stderr:      io.Discard,
+		Logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Client:      client,
+		Version:     "test",
+		SecretStore: store,
 	}
 	err := (&CallCmd{Method: "ping"}).Run(context.Background(), &CLI{State: stateFile, Format: "text"}, rt)
 	if err == nil {
@@ -379,12 +382,19 @@ func TestCallCmdSavesProactivelyRotatedTokenWhenRetryRefreshFails(t *testing.T) 
 		t.Fatalf("error does not wrap ErrSavedTokenRejected: %v", err)
 	}
 
-	loaded, err := state.Load(stateFile)
+	loaded, err := state.LoadWithSecrets(stateFile, store)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if loaded.CurrentToken == nil || loaded.CurrentToken.RefreshToken != "rotated-refresh" {
 		t.Fatalf("proactively rotated refresh token was lost: %#v", loaded.CurrentToken)
+	}
+	diskOnly, err := state.Load(stateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diskOnly.CurrentToken.RefreshToken != "" {
+		t.Fatalf("expected scrubbed refresh token on disk, got %q", diskOnly.CurrentToken.RefreshToken)
 	}
 }
 
@@ -458,10 +468,11 @@ func TestDiscoverAndRegisterCommands(t *testing.T) {
 
 	var out bytes.Buffer
 	rt := &Runtime{
-		Stdout: &out,
-		Stderr: io.Discard,
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		Client: httpClient,
+		Stdout:      &out,
+		Stderr:      io.Discard,
+		Logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Client:      httpClient,
+		SecretStore: secretstore.NewMemoryStore(),
 	}
 	cli := &CLI{State: filepath.Join(dir, "default.json"), Format: "json"}
 
@@ -517,7 +528,7 @@ func TestTokenAndShowJSONCommands(t *testing.T) {
 		}),
 	}
 	var out bytes.Buffer
-	rt := &Runtime{Stdout: &out, Stderr: io.Discard, Logger: newLogger(io.Discard, "debug", "json"), Client: httpClient}
+	rt := &Runtime{Stdout: &out, Stderr: io.Discard, Logger: newLogger(io.Discard, "debug", "json"), Client: httpClient, SecretStore: secretstore.NewMemoryStore()}
 	cli := &CLI{State: stateFile, Format: "json"}
 
 	if err := (&TokenCmd{Refresh: true, Export: true}).Run(context.Background(), cli, rt); err != nil {
@@ -568,7 +579,7 @@ func TestRotateCmdSuccessAndFailures(t *testing.T) {
 		return stateFile
 	}
 
-	if err := (&RotateCmd{Iterations: 0}).Run(context.Background(), &CLI{State: baseState(t)}, &Runtime{Stdout: io.Discard}); err == nil {
+	if err := (&RotateCmd{Iterations: 0}).Run(context.Background(), &CLI{State: baseState(t)}, &Runtime{Stdout: io.Discard, SecretStore: secretstore.NewMemoryStore()}); err == nil {
 		t.Fatal("expected error for iterations < 1")
 	}
 
@@ -579,7 +590,7 @@ func TestRotateCmdSuccessAndFailures(t *testing.T) {
 			return nil, errors.New("mcp unreachable")
 		}),
 	}
-	failRT := &Runtime{Stdout: io.Discard, Stderr: io.Discard, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Client: failClient, Version: "test"}
+	failRT := &Runtime{Stdout: io.Discard, Stderr: io.Discard, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Client: failClient, Version: "test", SecretStore: secretstore.NewMemoryStore()}
 	if err := (&RotateCmd{Iterations: 1, Delay: 0, Method: "tools/list"}).Run(context.Background(), &CLI{State: failFile}, failRT); err == nil || !strings.Contains(err.Error(), "mcp unreachable") {
 		t.Fatalf("pre-refresh failure error = %v", err)
 	}
@@ -621,8 +632,9 @@ func TestRotateCmdSuccessAndFailures(t *testing.T) {
 	}
 
 	okFile := baseState(t)
+	okStore := secretstore.NewMemoryStore()
 	var out bytes.Buffer
-	okRT := &Runtime{Stdout: &out, Stderr: io.Discard, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Client: okClient, Version: "test"}
+	okRT := &Runtime{Stdout: &out, Stderr: io.Discard, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Client: okClient, Version: "test", SecretStore: okStore}
 	if err := (&RotateCmd{Iterations: 2, Delay: 0, Method: "tools/list"}).Run(context.Background(), &CLI{State: okFile}, okRT); err != nil {
 		t.Fatal(err)
 	}
@@ -641,7 +653,7 @@ func TestRotateCmdSuccessAndFailures(t *testing.T) {
 		t.Fatalf("unexpected iteration 2 attempt: %#v", runAttempts[1])
 	}
 
-	loadedOK, err := state.Load(okFile)
+	loadedOK, err := state.LoadWithSecrets(okFile, okStore)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -703,7 +715,7 @@ func TestCheckOldRefreshTokensCmd(t *testing.T) {
 	// Limit: 1 must truncate the two non-empty historical tokens to 1, plus current.
 	limitedFile := newState(t)
 	var limitedOut bytes.Buffer
-	rt := &Runtime{Stdout: &limitedOut, Stderr: io.Discard, Logger: newLogger(io.Discard, "warn", "text"), Client: httpClient}
+	rt := &Runtime{Stdout: &limitedOut, Stderr: io.Discard, Logger: newLogger(io.Discard, "warn", "text"), Client: httpClient, SecretStore: secretstore.NewMemoryStore()}
 	if err := (&CheckOldRefreshTokensCmd{Limit: 1, IncludeCurrent: true}).Run(context.Background(), &CLI{State: limitedFile, Format: "json"}, rt); err != nil {
 		t.Fatal(err)
 	}
@@ -759,6 +771,125 @@ func TestCheckOldRefreshTokensCmd(t *testing.T) {
 		t.Fatal("expected error with no historical tokens")
 	}
 }
+
+func TestSecretStoreModesAndLogout(t *testing.T) {
+	dir := t.TempDir()
+	keyringFile := filepath.Join(dir, "keyring.json")
+	store := secretstore.NewMemoryStore()
+
+	st := &state.State{
+		Discovery: &state.DiscoveryState{ServerURL: "https://mcp.example.com/mcp"},
+		Client:    &state.ClientState{ClientID: "c1", ClientSecret: "c-secret"},
+	}
+	state.SetToken(st, state.TokenState{AccessToken: "a1", RefreshToken: "r1", TokenType: "Bearer"})
+	if err := state.SaveWithSecrets(keyringFile, st, store); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	rt := &Runtime{Stdout: &out, Stderr: io.Discard, SecretStore: store}
+	cli := &CLI{State: keyringFile, SecretStore: "keyring", Format: "json"}
+
+	// Redacted show displays fingerprints without needing raw secrets on disk.
+	if err := (&ShowCmd{DumpSensitive: false}).Run(cli, rt); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), state.Redacted("a1")) || strings.Contains(out.String(), `"a1"`) {
+		t.Fatalf("unexpected redacted show output:\n%s", out.String())
+	}
+
+	// Logout clears keyring entry and state secrets while preserving discovery and client_id.
+	out.Reset()
+	if err := (&LogoutCmd{}).Run(cli, rt); err != nil {
+		t.Fatal(err)
+	}
+	var logoutOut map[string]any
+	if err := json.Unmarshal(out.Bytes(), &logoutOut); err != nil {
+		t.Fatal(err)
+	}
+	if logoutOut["cleared_keyring"] != true {
+		t.Fatalf("expected cleared_keyring=true, got %#v", logoutOut)
+	}
+	afterLogout, err := state.Load(keyringFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterLogout.SecretID != "" || afterLogout.CurrentToken != nil || afterLogout.Client == nil || afterLogout.Client.ClientID != "c1" {
+		t.Fatalf("unexpected state after logout: %#v", afterLogout)
+	}
+
+	// Explicit --secret-store=file keeps raw tokens on disk without writing to keyring.
+	fileModePath := filepath.Join(dir, "file.json")
+	fileCLI := &CLI{State: fileModePath, SecretStore: "file"}
+	fileState := &state.State{
+		Discovery: &state.DiscoveryState{ServerURL: "https://mcp.example.com/mcp"},
+	}
+	state.SetToken(fileState, state.TokenState{AccessToken: "file-access", RefreshToken: "file-refresh"})
+	if err := rt.saveState(fileCLI, fileModePath, fileState); err != nil {
+		t.Fatal(err)
+	}
+	diskLoaded, err := state.Load(fileModePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diskLoaded.SecretID != "" || diskLoaded.CurrentToken == nil || diskLoaded.CurrentToken.AccessToken != "file-access" {
+		t.Fatalf("file secret-store did not persist raw token on disk: %#v", diskLoaded)
+	}
+
+	// Mixed mode: state created in keyring mode, logout invoked with --secret-store=file
+	// must still delete keyring secrets (or fail without clearing SecretID if unreachable).
+	mixedFile := filepath.Join(dir, "mixed.json")
+	mixedStore := secretstore.NewMemoryStore()
+	mixedState := &state.State{
+		Discovery: &state.DiscoveryState{ServerURL: "https://mcp.example.com/mcp"},
+		Client:    &state.ClientState{ClientID: "c2", ClientSecret: "s2"},
+	}
+	state.SetToken(mixedState, state.TokenState{AccessToken: "a-prev", RefreshToken: "r-prev"})
+	state.SetToken(mixedState, state.TokenState{AccessToken: "a-curr", RefreshToken: "r-curr"})
+	if err := state.SaveWithSecrets(mixedFile, mixedState, mixedStore); err != nil {
+		t.Fatal(err)
+	}
+	mixedSecretID := mixedState.SecretID
+
+	// Unreachable keyring must fail without clearing SecretID on disk.
+	brokenRT := &Runtime{Stdout: io.Discard, Stderr: io.Discard, SecretStore: failingSecretStore{err: errors.New("dbus unavailable")}}
+	if err := (&LogoutCmd{}).Run(&CLI{State: mixedFile, SecretStore: "file", Format: "json"}, brokenRT); err == nil {
+		t.Fatal("expected logout in file mode to fail when keyring is unreachable for keyring-backed state")
+	}
+	preserved, err := state.Load(mixedFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if preserved.SecretID != mixedSecretID {
+		t.Fatalf("SecretID was cleared despite keyring failure: got %q, want %q", preserved.SecretID, mixedSecretID)
+	}
+
+	// Reachable keyring deletes both primary and historical entries even with --secret-store=file.
+	out.Reset()
+	mixedRT := &Runtime{Stdout: &out, Stderr: io.Discard, SecretStore: mixedStore}
+	if err := (&LogoutCmd{}).Run(&CLI{State: mixedFile, SecretStore: "file", Format: "json"}, mixedRT); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mixedStore.Get(mixedSecretID); !errors.Is(err, secretstore.ErrNotFound) {
+		t.Fatalf("primary keyring secret still present after mixed-mode logout: %v", err)
+	}
+	if _, err := mixedStore.Get(mixedSecretID + "/prev/0"); !errors.Is(err, secretstore.ErrNotFound) {
+		t.Fatalf("historical keyring secret still present after mixed-mode logout: %v", err)
+	}
+	clearedMixed, err := state.Load(mixedFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if clearedMixed.SecretID != "" || clearedMixed.CurrentToken != nil {
+		t.Fatalf("unexpected state after mixed-mode logout: %#v", clearedMixed)
+	}
+}
+
+type failingSecretStore struct{ err error }
+
+func (f failingSecretStore) Get(string) (string, error) { return "", f.err }
+func (f failingSecretStore) Set(string, string) error   { return f.err }
+func (f failingSecretStore) Delete(string) error        { return f.err }
 
 func TestNewLoggerLevelsAndFormats(t *testing.T) {
 	levelCases := []struct {

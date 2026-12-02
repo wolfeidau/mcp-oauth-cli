@@ -81,7 +81,17 @@ Override it with `--state`:
 mcp-oauth-cli --state .mcp-oauth-cli/custom.json show
 ```
 
-The state file is written atomically with `0600` permissions and may contain sensitive values such as client secrets, authorization codes, access tokens, and refresh tokens. Human-readable and redacted JSON outputs replace secret values with SHA-256 fingerprints by default. Use `--dump-sensitive` only when you explicitly want raw token values.
+By default (`--secret-store keyring`), OAuth access tokens, refresh tokens, and client secrets are stored in the OS keyring (macOS Keychain, Linux Secret Service via D-Bus, or Windows Credential Manager) under service `mcp-oauth-cli`, referenced by `secret_id` in the state file. The state file itself is written atomically with `0600` permissions and keeps only non-secret inspection metadata and SHA-256 fingerprints, so `show` and `jq` work without exposing raw tokens.
+
+On headless Linux systems or CI environments without a keyring daemon, `--secret-store keyring` fails closed rather than silently writing plaintext tokens to disk. Opt into file-based secret storage explicitly with `--secret-store file` or `MCP_OAUTH_CLI_SECRET_STORE=file`.
+
+Use `logout` to delete stored tokens and client secrets from the keyring and clear them from the state file:
+
+```sh
+mcp-oauth-cli logout
+```
+
+Human-readable and redacted JSON outputs replace secret values with SHA-256 fingerprints by default. Use `--dump-sensitive` only when you explicitly want raw token values.
 
 `.mcp-oauth-cli*` is ignored by git.
 
@@ -90,10 +100,11 @@ The state file is written atomically with `0600` permissions and may contain sen
 These flags apply across commands:
 
 ```sh
---state      Path to the saved inspection state. Default: .mcp-oauth-cli/state.json
---format     Output format: text or json. Default: text (rotate and check-old-refresh-tokens always output JSON)
---log-level  Log level: debug, info, warn, error. Default: info
---log-format Log format: text or json. Default: text
+--state        Path to the saved inspection state. Default: .mcp-oauth-cli/state.json
+--secret-store Where to store OAuth tokens and client secrets: keyring or file ($MCP_OAUTH_CLI_SECRET_STORE). Default: keyring
+--format       Output format: text or json. Default: text (rotate and check-old-refresh-tokens always output JSON)
+--log-level    Log level: debug, info, warn, error. Default: info
+--log-format   Log format: text or json. Default: text
 ```
 
 Command results are written to stdout. Logs and interactive authorization prompts are written to stderr.

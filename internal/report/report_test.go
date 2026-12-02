@@ -72,6 +72,19 @@ func TestTokenSummary(t *testing.T) {
 	if !strings.Contains(sensitive.String(), "access_token: access-secret") || !strings.Contains(sensitive.String(), "refresh_token: refresh-secret") {
 		t.Fatalf("sensitive TokenSummary missing secrets:\n%s", sensitive.String())
 	}
+
+	// Fingerprint-only scrubbed token (stored in keyring) still displays redacted fingerprints.
+	scrubbed := &state.TokenState{
+		AccessFingerprint:  state.Fingerprint("access-secret"),
+		RefreshFingerprint: state.Fingerprint("refresh-secret"),
+		TokenType:          "Bearer",
+	}
+	var scrubbedOut bytes.Buffer
+	TokenSummary(&scrubbedOut, scrubbed, false)
+	if !strings.Contains(scrubbedOut.String(), "access_token: "+state.Redacted("access-secret")) ||
+		!strings.Contains(scrubbedOut.String(), "refresh_token: "+state.Redacted("refresh-secret")) {
+		t.Fatalf("scrubbed TokenSummary missing fingerprints:\n%s", scrubbedOut.String())
+	}
 }
 
 func TestStateSummary(t *testing.T) {
