@@ -56,14 +56,14 @@ func StateSummary(w io.Writer, st *state.State, dumpSensitive bool) {
 }
 
 func secret(value, fingerprint string, dumpSensitive bool) string {
-	if value == "" {
-		return ""
-	}
 	if dumpSensitive {
 		return value
 	}
 	if fingerprint != "" {
 		return "sha256:" + fingerprint
+	}
+	if value == "" {
+		return ""
 	}
 	return state.Redacted(value)
 }

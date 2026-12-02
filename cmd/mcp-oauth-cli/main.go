@@ -17,6 +17,7 @@ import (
 	"github.com/wolfeidau/mcp-oauth-cli/internal/app"
 	"github.com/wolfeidau/mcp-oauth-cli/internal/mcptest"
 	"github.com/wolfeidau/mcp-oauth-cli/internal/oauthflow"
+	"github.com/wolfeidau/mcp-oauth-cli/internal/secretstore"
 	"github.com/wolfeidau/mcp-oauth-cli/internal/state"
 )
 
@@ -29,11 +30,12 @@ var (
 )
 
 type CLI struct {
-	Version   kong.VersionFlag `name:"version" help:"Print version and exit."`
-	LogLevel  string           `enum:"debug,info,warn,error" default:"info" help:"Log level."`
-	LogFormat string           `enum:"text,json" default:"text" help:"Log format."`
-	State     string           `type:"path" default:"${default_state}" help:"Path to the saved inspection state."`
-	Format    string           `enum:"text,json" default:"text" help:"Command output format."`
+	Version     kong.VersionFlag `name:"version" help:"Print version and exit."`
+	LogLevel    string           `enum:"debug,info,warn,error" default:"info" help:"Log level."`
+	LogFormat   string           `enum:"text,json" default:"text" help:"Log format."`
+	State       string           `type:"path" default:"${default_state}" help:"Path to the saved inspection state."`
+	SecretStore string           `name:"secret-store" env:"MCP_OAUTH_CLI_SECRET_STORE" enum:"keyring,file" default:"keyring" help:"Where to store OAuth tokens and client secrets."`
+	Format      string           `enum:"text,json" default:"text" help:"Command output format."`
 
 	Discover              DiscoverCmd              `cmd:"" help:"Discover MCP OAuth metadata."`
 	Register              RegisterCmd              `cmd:"" help:"Register or save OAuth client credentials."`
@@ -43,14 +45,37 @@ type CLI struct {
 	Rotate                RotateCmd                `cmd:"" help:"Exercise refresh-token rotation with MCP calls."`
 	CheckOldRefreshTokens CheckOldRefreshTokensCmd `cmd:"" name:"check-old-refresh-tokens" help:"Check whether historical refresh tokens are still usable."`
 	Show                  ShowCmd                  `cmd:"" help:"Show the saved state summary."`
+	Logout                LogoutCmd                `cmd:"" help:"Delete saved tokens and secrets from the secret store and state."`
 }
 
 type Runtime struct {
-	Stdout  io.Writer
-	Stderr  io.Writer
-	Logger  *slog.Logger
-	Client  *http.Client
-	Version string
+	Stdout      io.Writer
+	Stderr      io.Writer
+	Logger      *slog.Logger
+	Client      *http.Client
+	Version     string
+	SecretStore secretstore.Store
+}
+
+func (rt *Runtime) storeFor(cli *CLI) secretstore.Store {
+	if cli != nil && cli.SecretStore == "file" {
+		return nil
+	}
+	if rt != nil && rt.SecretStore != nil {
+		return rt.SecretStore
+	}
+	return secretstore.NewKeyring()
+}
+
+func (rt *Runtime) loadState(cli *CLI, path string, includeSecrets bool) (*state.State, error) {
+	if !includeSecrets {
+		return state.Load(path)
+	}
+	return state.LoadWithSecrets(path, rt.storeFor(cli))
+}
+
+func (rt *Runtime) saveState(cli *CLI, path string, st *state.State) error {
+	return state.SaveWithSecrets(path, st, rt.storeFor(cli))
 }
 
 func (rt *Runtime) stderr() io.Writer {

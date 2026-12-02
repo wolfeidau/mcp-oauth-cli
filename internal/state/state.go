@@ -17,6 +17,7 @@ import (
 const DefaultPath = ".mcp-oauth-cli/state.json"
 
 type State struct {
+	SecretID             string                 `json:"secret_id,omitempty"`
 	RedirectURL          string                 `json:"redirect_url,omitempty"`
 	Discovery            *DiscoveryState        `json:"discovery,omitempty"`
 	Client               *ClientState           `json:"client,omitempty"`
@@ -244,8 +245,16 @@ func RedactToken(tok *TokenState) *TokenState {
 		return nil
 	}
 	cp := *tok
-	cp.AccessToken = Redacted(cp.AccessToken)
-	cp.RefreshToken = Redacted(cp.RefreshToken)
+	if cp.AccessToken != "" {
+		cp.AccessToken = Redacted(cp.AccessToken)
+	} else if cp.AccessFingerprint != "" {
+		cp.AccessToken = "sha256:" + cp.AccessFingerprint
+	}
+	if cp.RefreshToken != "" {
+		cp.RefreshToken = Redacted(cp.RefreshToken)
+	} else if cp.RefreshFingerprint != "" {
+		cp.RefreshToken = "sha256:" + cp.RefreshFingerprint
+	}
 	cp.Raw = nil
 	return &cp
 }

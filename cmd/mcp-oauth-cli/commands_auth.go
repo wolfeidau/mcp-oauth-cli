@@ -57,7 +57,7 @@ type RegisterCmd struct {
 }
 
 func (c *RegisterCmd) Run(ctx context.Context, cli *CLI, rt *Runtime) error {
-	st, err := state.Load(cli.State)
+	st, err := rt.loadState(cli, cli.State, true)
 	if err != nil {
 		return err
 	}
@@ -71,7 +71,7 @@ func (c *RegisterCmd) Run(ctx context.Context, cli *CLI, rt *Runtime) error {
 	}, rt.Client); err != nil {
 		return err
 	}
-	if err := state.Save(cli.State, st); err != nil {
+	if err := rt.saveState(cli, cli.State, st); err != nil {
 		return err
 	}
 	rt.Logger.Info("saved client registration", slog.String("mode", st.Client.Mode), slog.String("client_id", st.Client.ClientID))
@@ -92,7 +92,7 @@ type AuthorizeCmd struct {
 }
 
 func (c *AuthorizeCmd) Run(ctx context.Context, cli *CLI, rt *Runtime) error {
-	st, err := state.Load(cli.State)
+	st, err := rt.loadState(cli, cli.State, true)
 	if err != nil {
 		return err
 	}
@@ -129,7 +129,7 @@ func (c *AuthorizeCmd) Run(ctx context.Context, cli *CLI, rt *Runtime) error {
 	if instructions != "" {
 		state.SetServerInstructions(st, instructions)
 	}
-	if err := state.Save(cli.State, st); err != nil {
+	if err := rt.saveState(cli, cli.State, st); err != nil {
 		return err
 	}
 	if cli.Format == "json" {
@@ -147,7 +147,7 @@ type ShowCmd struct {
 }
 
 func (c *ShowCmd) Run(cli *CLI, rt *Runtime) error {
-	st, err := state.Load(cli.State)
+	st, err := rt.loadState(cli, cli.State, c.DumpSensitive)
 	if err != nil {
 		return err
 	}
@@ -159,4 +159,23 @@ func (c *ShowCmd) Run(cli *CLI, rt *Runtime) error {
 	}
 	report.StateSummary(rt.Stdout, st, c.DumpSensitive)
 	return nil
+}
+
+type LogoutCmd struct{}
+
+func (c *LogoutCmd) Run(cli *CLI, rt *Runtime) error {
+	st, err := state.Load(cli.State)
+	if err != nil {
+		return err
+	}
+	store := rt.storeFor(cli)
+	clearedKeyring := st.SecretID != "" && store != nil
+	if err := state.ClearSecrets(cli.State, st, store); err != nil {
+		return err
+	}
+	return writeOutput(cli, rt.Stdout, map[string]any{
+		"state":           cli.State,
+		"secret_store":    cli.SecretStore,
+		"cleared_keyring": clearedKeyring,
+	})
 }

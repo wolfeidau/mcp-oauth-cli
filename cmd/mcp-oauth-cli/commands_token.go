@@ -20,7 +20,7 @@ type TokenCmd struct {
 }
 
 func (c *TokenCmd) Run(ctx context.Context, cli *CLI, rt *Runtime) error {
-	st, err := state.Load(cli.State)
+	st, err := rt.loadState(cli, cli.State, c.Refresh || c.DumpSensitive)
 	if err != nil {
 		return err
 	}
@@ -28,7 +28,7 @@ func (c *TokenCmd) Run(ctx context.Context, cli *CLI, rt *Runtime) error {
 		if err := refreshSavedToken(ctx, st, rt.Client); err != nil {
 			return err
 		}
-		if err := state.Save(cli.State, st); err != nil {
+		if err := rt.saveState(cli, cli.State, st); err != nil {
 			return err
 		}
 	}
@@ -47,7 +47,7 @@ type CallCmd struct {
 }
 
 func (c *CallCmd) Run(ctx context.Context, cli *CLI, rt *Runtime) error {
-	st, err := state.Load(cli.State)
+	st, err := rt.loadState(cli, cli.State, true)
 	if err != nil {
 		return err
 	}
@@ -64,7 +64,7 @@ func (c *CallCmd) Run(ctx context.Context, cli *CLI, rt *Runtime) error {
 		if refreshErr := refreshSavedToken(ctx, st, rt.Client); refreshErr != nil {
 			err := fmt.Errorf("%w; refresh failed: %w", callErr, refreshErr)
 			if refreshed {
-				if saveErr := state.Save(cli.State, st); saveErr != nil {
+				if saveErr := rt.saveState(cli, cli.State, st); saveErr != nil {
 					return errors.Join(err, saveErr)
 				}
 			}
@@ -73,7 +73,7 @@ func (c *CallCmd) Run(ctx context.Context, cli *CLI, rt *Runtime) error {
 		res, callErr = mcpClient.Call(ctx, st, c.Method)
 	}
 	mcptest.AppendCall(st, c.Method, res, callErr)
-	if saveErr := state.Save(cli.State, st); saveErr != nil {
+	if saveErr := rt.saveState(cli, cli.State, st); saveErr != nil {
 		if callErr != nil {
 			return errors.Join(callErr, saveErr)
 		}
@@ -92,7 +92,7 @@ type RotateCmd struct {
 }
 
 func (c *RotateCmd) Run(ctx context.Context, cli *CLI, rt *Runtime) error {
-	st, err := state.Load(cli.State)
+	st, err := rt.loadState(cli, cli.State, true)
 	if err != nil {
 		return err
 	}
@@ -109,7 +109,7 @@ func (c *RotateCmd) Run(ctx context.Context, cli *CLI, rt *Runtime) error {
 				Iteration: i, BeforeFingerprint: before, Error: callErr.Error(), CreatedAt: time.Now().UTC(),
 			}
 			st.RotationAttempts = append(st.RotationAttempts, attempt)
-			if saveErr := state.Save(cli.State, st); saveErr != nil {
+			if saveErr := rt.saveState(cli, cli.State, st); saveErr != nil {
 				return errors.Join(callErr, saveErr)
 			}
 			return callErr
@@ -130,7 +130,7 @@ func (c *RotateCmd) Run(ctx context.Context, cli *CLI, rt *Runtime) error {
 		}
 		st.RotationAttempts = append(st.RotationAttempts, attempt)
 		runAttempts = append(runAttempts, attempt)
-		if saveErr := state.Save(cli.State, st); saveErr != nil {
+		if saveErr := rt.saveState(cli, cli.State, st); saveErr != nil {
 			if stepErr != nil {
 				return errors.Join(fmt.Errorf("rotation iteration %d failed: %w", i, stepErr), saveErr)
 			}
@@ -161,7 +161,7 @@ func (c *CheckOldRefreshTokensCmd) Run(ctx context.Context, cli *CLI, rt *Runtim
 	if c.Limit < 0 {
 		return fmt.Errorf("limit must be zero or greater")
 	}
-	st, err := state.Load(cli.State)
+	st, err := rt.loadState(cli, cli.State, true)
 	if err != nil {
 		return err
 	}
@@ -184,7 +184,7 @@ func (c *CheckOldRefreshTokensCmd) Run(ctx context.Context, cli *CLI, rt *Runtim
 		checks = append(checks, checkRefreshToken(ctx, st, -1, *st.CurrentToken, rt.Client))
 	}
 	st.OldRefreshChecks = append(st.OldRefreshChecks, checks...)
-	if err := state.Save(cli.State, st); err != nil {
+	if err := rt.saveState(cli, cli.State, st); err != nil {
 		return err
 	}
 	return report.JSON(rt.Stdout, checks)
