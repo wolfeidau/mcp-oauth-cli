@@ -1,12 +1,23 @@
 version: "2"
 
 linters:
+  default: none
   enable:
+    - bodyclose
     - errcheck
+    - errorlint
+    - gosec
     - govet
     - ineffassign
+    - misspell
     - staticcheck
+    - unparam
     - unused
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - gosec
 
 formatters:
   enable:

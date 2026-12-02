@@ -35,25 +35,25 @@ The CLI is designed as a step-by-step inspection tool. Commands read and write a
 Override it with `--state`:
 
 ```sh
-mcp-oauth-cli --state ./tmp/state.json show
+mcp-oauth-cli --state .mcp-oauth-cli/custom.json show
 ```
 
-The state file is written with `0600` permissions and may contain sensitive values such as client secrets, authorization codes, access tokens, and refresh tokens. Human-readable output redacts token values by default and prints SHA-256 fingerprints. Use `--dump-sensitive` only when you explicitly want raw token values.
+The state file is written atomically with `0600` permissions and may contain sensitive values such as client secrets, authorization codes, access tokens, and refresh tokens. Human-readable and redacted JSON outputs replace secret values with SHA-256 fingerprints by default. Use `--dump-sensitive` only when you explicitly want raw token values.
 
-`.mcp-oauth-cli/` is ignored by git.
+`.mcp-oauth-cli*` is ignored by git.
 
 ## Global Flags
 
-These flags work with every command:
+These flags apply across commands:
 
 ```sh
 --state      Path to the saved inspection state. Default: .mcp-oauth-cli/state.json
---format     Output format: text or json. Default: text
+--format     Output format: text or json. Default: text (rotate and check-old-refresh-tokens always output JSON)
 --log-level  Log level: debug, info, warn, error. Default: info
 --log-format Log format: text or json. Default: text
 ```
 
-Command results are written to stdout. Logs are written to stderr.
+Command results are written to stdout. Logs and interactive authorization prompts are written to stderr.
 
 ## Typical Workflow
 
@@ -76,15 +76,14 @@ This saves:
 - MCP server URL.
 - Protected resource metadata URL.
 - Protected resource metadata.
-- Authorization server metadata.
-- Whether PKCE `S256` support is advertised.
+- Authorization server metadata (including `code_challenge_methods_supported`, which `discover` prints as `pkce_s256`).
 
 Write to a different state file for this first step:
 
 ```sh
 mcp-oauth-cli discover \
   --server https://example.com/mcp \
-  --out ./state/example.json
+  --out .mcp-oauth-cli/example.json
 ```
 
 Machine-readable output:
@@ -101,10 +100,10 @@ If the authorization server supports Dynamic Client Registration:
 mcp-oauth-cli register
 ```
 
-Add scopes:
+Add scopes or override the dynamic registration client name (default: `mcp-oauth-cli`):
 
 ```sh
-mcp-oauth-cli register --scope read --scope write
+mcp-oauth-cli register --client-name my-mcp-tester --scope read --scope write
 ```
 
 Set a redirect URL explicitly:
@@ -279,7 +278,7 @@ The command prints JSON and appends results to `old_refresh_checks` in the state
 - Whether the refresh token rotated or was reused.
 - Any token endpoint error.
 
-This command intentionally sends old refresh tokens to the real token endpoint. Some authorization servers revoke token families or rotate again when an old refresh token is reused, so run it against test tenants or disposable credentials when possible.
+This command intentionally sends old refresh tokens to the real token endpoint. Some authorization servers revoke token families or rotate again when an old refresh token is reused, so run it against test tenants or disposable credentials when possible. Note that `--include-current` is read-only with respect to `current_token` in state: if the server rotates single-use refresh tokens on that check, the saved current refresh token may no longer be valid.
 
 ## Inspect Saved State
 
@@ -326,7 +325,7 @@ go run ./cmd/mcp-oauth-cli --format json show
 With a custom state path:
 
 ```sh
-STATE=./tmp/example-state.json
+STATE=.mcp-oauth-cli/example-state.json
 SERVER_URL=https://example.com/mcp
 
 go run ./cmd/mcp-oauth-cli --state "$STATE" discover --server "$SERVER_URL"
@@ -337,7 +336,13 @@ go run ./cmd/mcp-oauth-cli --state "$STATE" rotate --iterations 3
 
 ## Development
 
-Run tests:
+Toolchain versions (`go`, `golangci-lint`, and `shellcheck`) are pinned in `mise.toml` and `mise.lock`. Install them with:
+
+```sh
+mise install
+```
+
+Run tests (with the race detector and uncached execution):
 
 ```sh
 make test
@@ -349,20 +354,21 @@ Format code with `gofmt` and `gci`:
 make fmt
 ```
 
-Run lint checks:
+Run lint and module tidy checks:
 
 ```sh
 make lint
+make tidy
 ```
 
-Run everything manually:
+Or run the `mise` tasks directly:
 
 ```sh
-go test ./...
-go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest run
+mise run check:tidy
+mise run check:lint
 ```
 
-CI runs tests and `golangci-lint` on pushes and pull requests.
+CI (`.buildkite/pipeline.yml`) runs `mise run check:tidy`, `mise run check:lint` (`golangci-lint` and `shellcheck`), `make build`, and `go test -race -count=1` with coverage artifacts on pushes and pull requests.
 
 ## Current Scope
 

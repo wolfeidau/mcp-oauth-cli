@@ -104,7 +104,7 @@ func Load(path string) (*State, error) {
 	if path == "" {
 		path = DefaultPath
 	}
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) //nolint:gosec // user-specified CLI state file path
 	if errors.Is(err, os.ErrNotExist) {
 		return &State{}, nil
 	}
