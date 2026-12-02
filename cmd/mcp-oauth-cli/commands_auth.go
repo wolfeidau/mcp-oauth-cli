@@ -8,6 +8,7 @@ import (
 	"github.com/wolfeidau/mcp-oauth-cli/internal/mcptest"
 	"github.com/wolfeidau/mcp-oauth-cli/internal/oauthflow"
 	"github.com/wolfeidau/mcp-oauth-cli/internal/report"
+	"github.com/wolfeidau/mcp-oauth-cli/internal/secretstore"
 	"github.com/wolfeidau/mcp-oauth-cli/internal/state"
 )
 
@@ -147,7 +148,15 @@ type ShowCmd struct {
 }
 
 func (c *ShowCmd) Run(cli *CLI, rt *Runtime) error {
-	st, err := rt.loadState(cli, cli.State, c.DumpSensitive)
+	var (
+		st  *state.State
+		err error
+	)
+	if c.DumpSensitive {
+		st, err = rt.loadStateWithHistory(cli, cli.State)
+	} else {
+		st, err = rt.loadState(cli, cli.State, false)
+	}
 	if err != nil {
 		return err
 	}
@@ -168,8 +177,12 @@ func (c *LogoutCmd) Run(cli *CLI, rt *Runtime) error {
 	if err != nil {
 		return err
 	}
-	store := rt.storeFor(cli)
-	clearedKeyring := st.SecretID != "" && store != nil
+	var store secretstore.Store
+	clearedKeyring := false
+	if st.SecretID != "" {
+		store = rt.keyringStore()
+		clearedKeyring = true
+	}
 	if err := state.ClearSecrets(cli.State, st, store); err != nil {
 		return err
 	}

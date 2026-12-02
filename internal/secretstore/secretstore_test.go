@@ -49,10 +49,10 @@ func TestKeyringStoreRoundTripAndCompression(t *testing.T) {
 	if err := ks.Set("acct-1", payload); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(stored["acct-1"], gzipPrefix) {
-		t.Fatalf("expected compressed payload prefix, got %q", stored["acct-1"])
+	// Short payloads are stored uncompressed when gzip+base64 would expand them.
+	if stored["acct-1"] != payload {
+		t.Fatalf("expected short payload stored uncompressed, got %q", stored["acct-1"])
 	}
-
 	got, err := ks.Get("acct-1")
 	if err != nil {
 		t.Fatal(err)
@@ -61,14 +61,27 @@ func TestKeyringStoreRoundTripAndCompression(t *testing.T) {
 		t.Fatalf("Get = %q, want %q", got, payload)
 	}
 
-	// Plain uncompressed payloads remain readable.
-	stored["plain"] = payload
-	gotPlain, err := ks.Get("plain")
-	if err != nil {
+	// Compressible payloads use the gz1: prefix and shrink below raw length.
+	compressible := strings.Repeat(`{"scope":"read write admin"}`, 30)
+	if err := ks.Set("acct-gz", compressible); err != nil {
 		t.Fatal(err)
 	}
-	if gotPlain != payload {
-		t.Fatalf("Get plain = %q, want %q", gotPlain, payload)
+	if !strings.HasPrefix(stored["acct-gz"], gzipPrefix) || len(stored["acct-gz"]) >= len(compressible) {
+		t.Fatalf("expected compressed payload shorter than %d, got len=%d prefix=%q", len(compressible), len(stored["acct-gz"]), stored["acct-gz"][:4])
+	}
+	gotGZ, err := ks.Get("acct-gz")
+	if err != nil || gotGZ != compressible {
+		t.Fatalf("Get compressed = (%q, %v)", gotGZ, err)
+	}
+
+	// Values literally starting with gz1: still round-trip unambiguously.
+	prefixed := gzipPrefix + "literal"
+	if err := ks.Set("acct-prefixed", prefixed); err != nil {
+		t.Fatal(err)
+	}
+	gotPrefixed, err := ks.Get("acct-prefixed")
+	if err != nil || gotPrefixed != prefixed {
+		t.Fatalf("Get prefixed = (%q, %v), want %q", gotPrefixed, err, prefixed)
 	}
 
 	if err := ks.Delete("acct-1"); err != nil {

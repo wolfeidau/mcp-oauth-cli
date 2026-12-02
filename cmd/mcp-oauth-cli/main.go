@@ -57,14 +57,18 @@ type Runtime struct {
 	SecretStore secretstore.Store
 }
 
-func (rt *Runtime) storeFor(cli *CLI) secretstore.Store {
-	if cli != nil && cli.SecretStore == "file" {
-		return nil
-	}
+func (rt *Runtime) keyringStore() secretstore.Store {
 	if rt != nil && rt.SecretStore != nil {
 		return rt.SecretStore
 	}
 	return secretstore.NewKeyring()
+}
+
+func (rt *Runtime) storeFor(cli *CLI) secretstore.Store {
+	if cli != nil && cli.SecretStore == "file" {
+		return nil
+	}
+	return rt.keyringStore()
 }
 
 func (rt *Runtime) loadState(cli *CLI, path string, includeSecrets bool) (*state.State, error) {
@@ -72,6 +76,10 @@ func (rt *Runtime) loadState(cli *CLI, path string, includeSecrets bool) (*state
 		return state.Load(path)
 	}
 	return state.LoadWithSecrets(path, rt.storeFor(cli))
+}
+
+func (rt *Runtime) loadStateWithHistory(cli *CLI, path string) (*state.State, error) {
+	return state.LoadWithHistorySecrets(path, rt.storeFor(cli))
 }
 
 func (rt *Runtime) saveState(cli *CLI, path string, st *state.State) error {

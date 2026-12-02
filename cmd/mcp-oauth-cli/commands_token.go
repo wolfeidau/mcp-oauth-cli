@@ -161,7 +161,7 @@ func (c *CheckOldRefreshTokensCmd) Run(ctx context.Context, cli *CLI, rt *Runtim
 	if c.Limit < 0 {
 		return fmt.Errorf("limit must be zero or greater")
 	}
-	st, err := rt.loadState(cli, cli.State, true)
+	st, err := rt.loadStateWithHistory(cli, cli.State)
 	if err != nil {
 		return err
 	}

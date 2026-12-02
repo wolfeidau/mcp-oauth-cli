@@ -93,7 +93,14 @@ func encodePayload(value string) (string, error) {
 	if err := gz.Close(); err != nil {
 		return "", err
 	}
-	return gzipPrefix + base64.StdEncoding.EncodeToString(buf.Bytes()), nil
+	encoded := gzipPrefix + base64.StdEncoding.EncodeToString(buf.Bytes())
+	// Only use gzip+base64 when it actually shrinks the payload (or when the
+	// raw value starts with gzipPrefix), so incompressible JWTs are not
+	// expanded before go-keyring's own base64 framing.
+	if len(encoded) < len(value) || strings.HasPrefix(value, gzipPrefix) {
+		return encoded, nil
+	}
+	return value, nil
 }
 
 func decodePayload(raw string) (string, error) {

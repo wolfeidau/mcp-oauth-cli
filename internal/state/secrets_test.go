@@ -1,8 +1,11 @@
 package state
 
 import (
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,6 +24,32 @@ type failingStore struct {
 func (f failingStore) Get(string) (string, error) { return "", f.err }
 func (f failingStore) Set(string, string) error   { return f.err }
 func (f failingStore) Delete(string) error        { return f.err }
+
+// macOSCappedStore enforces go-keyring v0.2.8's macOS Keychain command-length
+// cap (4096 bytes after go-keyring's base64 framing) on every Set call.
+type macOSCappedStore struct {
+	*secretstore.MemoryStore
+	maxCmdLen int
+}
+
+func (s *macOSCappedStore) Set(account, value string) error {
+	b64 := "go-keyring-base64:" + base64.StdEncoding.EncodeToString([]byte(value))
+	cmd := fmt.Sprintf("add-generic-password -U -s '%s' -a '%s' -w '%s'\n", secretstore.Service, account, b64)
+	if len(cmd) > s.maxCmdLen {
+		return fmt.Errorf("keyring command too big: %d > %d", len(cmd), s.maxCmdLen)
+	}
+	return s.MemoryStore.Set(account, value)
+}
+
+func randomJWT(t *testing.T, byteLen int) string {
+	t.Helper()
+	raw := make([]byte, byteLen)
+	if _, err := rand.Read(raw); err != nil {
+		t.Fatal(err)
+	}
+	encoded := base64.RawURLEncoding.EncodeToString(raw)
+	return "eyJhbGciOiJSUzI1NiJ9." + encoded + ".sig"
+}
 
 func TestSaveAndLoadWithSecrets(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
@@ -48,14 +77,14 @@ func TestSaveAndLoadWithSecrets(t *testing.T) {
 			RefreshToken: "refresh-current",
 			TokenType:    "Bearer",
 			Scope:        "openid",
-			Raw:          json.RawMessage(`{"access_token":"access-current"}`),
+			Raw:          json.RawMessage(`{"access_token":"access-current","refresh_token":"refresh-current"}`),
 		},
 		PreviousTokens: []TokenState{
 			{
 				AccessToken:  "access-old",
 				RefreshToken: "refresh-old",
 				TokenType:    "Bearer",
-				Raw:          json.RawMessage(`{"access_token":"access-old"}`),
+				Raw:          json.RawMessage(`{"access_token":"access-old","refresh_token":"refresh-old"}`),
 			},
 		},
 	}
@@ -107,7 +136,7 @@ func TestSaveAndLoadWithSecrets(t *testing.T) {
 		t.Fatalf("RedactToken on scrubbed token = %#v", redacted)
 	}
 
-	// LoadWithSecrets hydrates all secrets back from the store.
+	// LoadWithSecrets hydrates primary secrets without reading history entries.
 	hydrated, err := LoadWithSecrets(path, store)
 	if err != nil {
 		t.Fatal(err)
@@ -118,11 +147,88 @@ func TestSaveAndLoadWithSecrets(t *testing.T) {
 	if hydrated.CurrentToken.AccessToken != "access-current" || hydrated.CurrentToken.RefreshToken != "refresh-current" {
 		t.Fatalf("hydrated current token mismatch: %#v", hydrated.CurrentToken)
 	}
-	if string(hydrated.CurrentToken.Raw) != `{"access_token":"access-current"}` {
-		t.Fatalf("hydrated raw mismatch: %s", string(hydrated.CurrentToken.Raw))
+	if hydrated.CurrentToken.Raw != nil {
+		t.Fatalf("expected Raw omitted from keyring bundle, got %s", string(hydrated.CurrentToken.Raw))
 	}
-	if hydrated.PreviousTokens[0].AccessToken != "access-old" || hydrated.PreviousTokens[0].RefreshToken != "refresh-old" {
-		t.Fatalf("hydrated previous token mismatch: %#v", hydrated.PreviousTokens[0])
+	if hydrated.PreviousTokens[0].RefreshToken != "" {
+		t.Fatalf("LoadWithSecrets should not hydrate history entries eagerly: %#v", hydrated.PreviousTokens[0])
+	}
+
+	// LoadWithHistorySecrets hydrates per-entry historical refresh tokens.
+	withHistory, err := LoadWithHistorySecrets(path, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if withHistory.PreviousTokens[0].RefreshToken != "refresh-old" {
+		t.Fatalf("hydrated historical refresh token mismatch: %#v", withHistory.PreviousTokens[0])
+	}
+}
+
+func TestSaveWithSecretsBoundedSizeAcrossJWTRotations(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rotate.json")
+	store := &macOSCappedStore{
+		MemoryStore: secretstore.NewMemoryStore(),
+		maxCmdLen:   4096,
+	}
+
+	st := &State{
+		Discovery: &DiscoveryState{ServerURL: "https://mcp.example.com/mcp"},
+		Client:    &ClientState{ClientID: "c1", ClientSecret: "client-secret-value"},
+	}
+
+	// Simulate 10 rotations with ~1.2 KB incompressible JWT access tokens and Raw payloads.
+	var wantRefreshes []string
+	for i := range 10 {
+		access := randomJWT(t, 900) // ~1225 bytes
+		refresh := fmt.Sprintf("refresh-token-%02d-%s", i, randomJWT(t, 96))
+		wantRefreshes = append(wantRefreshes, refresh)
+		SetToken(st, TokenState{
+			AccessToken:  access,
+			RefreshToken: refresh,
+			TokenType:    "Bearer",
+			Raw:          json.RawMessage(fmt.Sprintf(`{"access_token":%q,"refresh_token":%q}`, access, refresh)),
+		})
+		if err := SaveWithSecrets(path, st, store); err != nil {
+			t.Fatalf("rotation %d SaveWithSecrets failed macOS 4096-byte cap: %v", i, err)
+		}
+		// Reload via primary-only LoadWithSecrets between rotations (matching rotate/call).
+		var err error
+		st, err = LoadWithSecrets(path, store)
+		if err != nil {
+			t.Fatalf("rotation %d LoadWithSecrets failed: %v", i, err)
+		}
+	}
+
+	// All 9 previous refresh tokens + current refresh token must be recoverable.
+	full, err := LoadWithHistorySecrets(path, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(full.PreviousTokens) != 9 {
+		t.Fatalf("PreviousTokens = %d, want 9", len(full.PreviousTokens))
+	}
+	for i := range 9 {
+		if full.PreviousTokens[i].RefreshToken != wantRefreshes[i] {
+			t.Fatalf("PreviousTokens[%d].RefreshToken mismatch", i)
+		}
+	}
+	if full.CurrentToken.RefreshToken != wantRefreshes[9] {
+		t.Fatalf("CurrentToken.RefreshToken mismatch")
+	}
+
+	// ClearSecrets must remove primary item and every per-entry prev/<n> item.
+	secretID := full.SecretID
+	if err := ClearSecrets(path, full, store); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Get(secretID); !errors.Is(err, secretstore.ErrNotFound) {
+		t.Fatalf("primary secret %q still present: %v", secretID, err)
+	}
+	for i := range 9 {
+		acct := prevSecretAccount(secretID, i)
+		if _, err := store.Get(acct); !errors.Is(err, secretstore.ErrNotFound) {
+			t.Fatalf("historical secret %q still present: %v", acct, err)
+		}
 	}
 }
 
@@ -174,21 +280,43 @@ func TestClearSecretsAndErrorHandling(t *testing.T) {
 	st := &State{
 		Discovery: &DiscoveryState{ServerURL: "https://mcp.example.com/mcp"},
 		Client:    &ClientState{ClientID: "c1", ClientSecret: "s1"},
-		CurrentToken: &TokenState{
-			AccessToken:  "a1",
-			RefreshToken: "r1",
-		},
 	}
+	SetToken(st, TokenState{AccessToken: "a0", RefreshToken: "r0"})
+	SetToken(st, TokenState{AccessToken: "a1", RefreshToken: "r1"})
 	if err := SaveWithSecrets(path, st, store); err != nil {
 		t.Fatal(err)
 	}
 	secretID := st.SecretID
 
+	// ClearSecrets must refuse to orphan a SecretID if store is nil.
+	if err := ClearSecrets(path, st, nil); err == nil {
+		t.Fatal("expected error calling ClearSecrets with nil store when SecretID is set")
+	}
+	if st.SecretID != secretID {
+		t.Fatalf("SecretID mutated on error: got %q, want %q", st.SecretID, secretID)
+	}
+
+	// Failing store must leave SecretID untouched on disk.
+	boom := errors.New("keyring unavailable")
+	if err := ClearSecrets(path, st, failingStore{err: boom}); !errors.Is(err, boom) {
+		t.Fatalf("expected keyring error on ClearSecrets, got %v", err)
+	}
+	stillOnDisk, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stillOnDisk.SecretID != secretID {
+		t.Fatalf("SecretID cleared on disk despite keyring failure: %q", stillOnDisk.SecretID)
+	}
+
 	if err := ClearSecrets(path, st, store); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.Get(secretID); !errors.Is(err, secretstore.ErrNotFound) {
-		t.Fatalf("expected secret deleted from store, got err=%v", err)
+		t.Fatalf("expected primary secret deleted from store, got err=%v", err)
+	}
+	if _, err := store.Get(prevSecretAccount(secretID, 0)); !errors.Is(err, secretstore.ErrNotFound) {
+		t.Fatalf("expected historical secret deleted from store, got err=%v", err)
 	}
 	if st.SecretID != "" || st.CurrentToken != nil || st.Client.ClientSecret != "" || st.Client.ClientID != "c1" {
 		t.Fatalf("unexpected state after ClearSecrets: %#v", st)
@@ -196,8 +324,7 @@ func TestClearSecretsAndErrorHandling(t *testing.T) {
 
 	// Failing store fails closed and never writes plaintext tokens to disk.
 	failPath := filepath.Join(t.TempDir(), "fail.json")
-	boom := errors.New("keyring unavailable")
-	err := SaveWithSecrets(failPath, &State{
+	err = SaveWithSecrets(failPath, &State{
 		CurrentToken: &TokenState{AccessToken: "top-secret"},
 	}, failingStore{err: boom})
 	if !errors.Is(err, boom) {

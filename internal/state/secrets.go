@@ -12,16 +12,14 @@ import (
 )
 
 type SecretBundle struct {
-	ClientSecret             string         `json:"client_secret,omitempty"`
-	RegistrationClientSecret string         `json:"registration_client_secret,omitempty"`
-	CurrentToken             *TokenSecrets  `json:"current_token,omitempty"`
-	PreviousTokens           []TokenSecrets `json:"previous_tokens,omitempty"`
+	ClientSecret             string        `json:"client_secret,omitempty"`
+	RegistrationClientSecret string        `json:"registration_client_secret,omitempty"`
+	CurrentToken             *TokenSecrets `json:"current_token,omitempty"`
 }
 
 type TokenSecrets struct {
-	AccessToken  string          `json:"access_token,omitempty"`
-	RefreshToken string          `json:"refresh_token,omitempty"`
-	Raw          json.RawMessage `json:"raw,omitempty"`
+	AccessToken  string `json:"access_token,omitempty"`
+	RefreshToken string `json:"refresh_token,omitempty"`
 }
 
 func (b *SecretBundle) hasSecrets() bool {
@@ -31,23 +29,19 @@ func (b *SecretBundle) hasSecrets() bool {
 	if b.ClientSecret != "" || b.RegistrationClientSecret != "" {
 		return true
 	}
-	if b.CurrentToken != nil && b.CurrentToken.hasSecrets() {
-		return true
-	}
-	for _, tok := range b.PreviousTokens {
-		if tok.hasSecrets() {
-			return true
-		}
-	}
-	return false
+	return b.CurrentToken != nil && b.CurrentToken.hasSecrets()
 }
 
 func (t TokenSecrets) hasSecrets() bool {
-	return t.AccessToken != "" || t.RefreshToken != "" || len(t.Raw) > 0
+	return t.AccessToken != "" || t.RefreshToken != ""
+}
+
+func prevSecretAccount(secretID string, index int) string {
+	return fmt.Sprintf("%s/prev/%d", secretID, index)
 }
 
 // LoadWithSecrets loads the state file and, when store is non-nil and SecretID
-// is set, hydrates raw tokens and client secrets from store.
+// is set, hydrates the current token and client secrets from store.
 func LoadWithSecrets(path string, store secretstore.Store) (*State, error) {
 	st, err := Load(path)
 	if err != nil {
@@ -67,13 +61,45 @@ func LoadWithSecrets(path string, store secretstore.Store) (*State, error) {
 	if err := json.Unmarshal([]byte(raw), &bundle); err != nil {
 		return nil, fmt.Errorf("decode stored secrets for %q: %w", st.SecretID, err)
 	}
-	applySecrets(st, &bundle)
+	applyPrimarySecrets(st, &bundle)
 	return st, nil
 }
 
-// SaveWithSecrets writes state to disk. When store is non-nil, raw tokens and
-// client secrets are stored in store under st.SecretID and stripped from the
-// JSON file on disk while preserving metadata and SHA-256 fingerprints.
+// LoadWithHistorySecrets loads the state file, current secrets, and per-entry
+// historical refresh tokens stored under <secret_id>/prev/<index>.
+func LoadWithHistorySecrets(path string, store secretstore.Store) (*State, error) {
+	st, err := LoadWithSecrets(path, store)
+	if err != nil {
+		return nil, err
+	}
+	if store == nil || st.SecretID == "" {
+		return st, nil
+	}
+	for i := range st.PreviousTokens {
+		if st.PreviousTokens[i].RefreshToken != "" || st.PreviousTokens[i].RefreshFingerprint == "" {
+			continue
+		}
+		raw, err := store.Get(prevSecretAccount(st.SecretID, i))
+		if err != nil {
+			if errors.Is(err, secretstore.ErrNotFound) {
+				continue
+			}
+			return nil, err
+		}
+		var ts TokenSecrets
+		if err := json.Unmarshal([]byte(raw), &ts); err != nil {
+			return nil, fmt.Errorf("decode historical secret %d for %q: %w", i, st.SecretID, err)
+		}
+		st.PreviousTokens[i].RefreshToken = ts.RefreshToken
+	}
+	return st, nil
+}
+
+// SaveWithSecrets writes state to disk. When store is non-nil, current token
+// and client secrets are stored under st.SecretID, historical refresh tokens
+// are stored in separate <secret_id>/prev/<index> entries so the primary item
+// stays bounded in size, and raw secrets are stripped from disk while
+// preserving metadata and SHA-256 fingerprints.
 func SaveWithSecrets(path string, st *State, store secretstore.Store) error {
 	if st == nil {
 		return errors.New("state is nil")
@@ -81,8 +107,11 @@ func SaveWithSecrets(path string, st *State, store secretstore.Store) error {
 	if store == nil {
 		return Save(path, st)
 	}
-	bundle := extractSecrets(st)
-	if bundle.hasSecrets() {
+	bundle := extractPrimarySecrets(st)
+	hasHistoryInMem := hasInMemoryHistoryRefresh(st)
+	hasAnyHistory := hasHistoryInMem || hasHistoryFingerprints(st)
+
+	if bundle.hasSecrets() || hasHistoryInMem {
 		if st.SecretID == "" {
 			id, err := newSecretID(st)
 			if err != nil {
@@ -90,6 +119,9 @@ func SaveWithSecrets(path string, st *State, store secretstore.Store) error {
 			}
 			st.SecretID = id
 		}
+	}
+
+	if bundle.hasSecrets() {
 		data, err := json.Marshal(bundle) //nolint:gosec // marshaling secret bundle specifically for OS keyring storage
 		if err != nil {
 			return fmt.Errorf("encode secrets: %w", err)
@@ -97,24 +129,50 @@ func SaveWithSecrets(path string, st *State, store secretstore.Store) error {
 		if err := store.Set(st.SecretID, string(data)); err != nil {
 			return err
 		}
-	} else if st.SecretID != "" {
+	} else if st.SecretID != "" && !hasAnyHistory {
 		if err := store.Delete(st.SecretID); err != nil && !errors.Is(err, secretstore.ErrNotFound) {
 			return err
 		}
 		st.SecretID = ""
 	}
+
+	if st.SecretID != "" {
+		for i, tok := range st.PreviousTokens {
+			if tok.RefreshToken == "" {
+				continue
+			}
+			data, err := json.Marshal(TokenSecrets{RefreshToken: tok.RefreshToken}) //nolint:gosec // marshaling historical refresh token specifically for OS keyring storage
+			if err != nil {
+				return fmt.Errorf("encode historical secret %d: %w", i, err)
+			}
+			if err := store.Set(prevSecretAccount(st.SecretID, i), string(data)); err != nil {
+				return err
+			}
+		}
+	}
+
 	return Save(path, scrubForDisk(st))
 }
 
-// ClearSecrets removes stored secrets from store (if present) and clears tokens,
-// client secrets, and authorization codes from st before saving to disk.
+// ClearSecrets removes stored secrets (primary and per-entry history) from
+// store and clears tokens, client secrets, and authorization codes from st
+// before saving to disk. If st.SecretID is set, store must be non-nil and
+// keyring deletion must succeed before st.SecretID is cleared on disk.
 func ClearSecrets(path string, st *State, store secretstore.Store) error {
 	if st == nil {
 		return errors.New("state is nil")
 	}
-	if store != nil && st.SecretID != "" {
+	if st.SecretID != "" {
+		if store == nil {
+			return fmt.Errorf("cannot clear keyring secrets for %q without a keyring store", st.SecretID)
+		}
 		if err := store.Delete(st.SecretID); err != nil && !errors.Is(err, secretstore.ErrNotFound) {
 			return err
+		}
+		for i := range st.PreviousTokens {
+			if err := store.Delete(prevSecretAccount(st.SecretID, i)); err != nil && !errors.Is(err, secretstore.ErrNotFound) {
+				return err
+			}
 		}
 	}
 	st.SecretID = ""
@@ -130,7 +188,7 @@ func ClearSecrets(path string, st *State, store secretstore.Store) error {
 	return Save(path, st)
 }
 
-func extractSecrets(st *State) *SecretBundle {
+func extractPrimarySecrets(st *State) *SecretBundle {
 	bundle := &SecretBundle{}
 	if st.Client != nil {
 		bundle.ClientSecret = st.Client.ClientSecret
@@ -142,33 +200,33 @@ func extractSecrets(st *State) *SecretBundle {
 		ts := TokenSecrets{
 			AccessToken:  st.CurrentToken.AccessToken,
 			RefreshToken: st.CurrentToken.RefreshToken,
-			Raw:          st.CurrentToken.Raw,
 		}
 		if ts.hasSecrets() {
 			bundle.CurrentToken = &ts
 		}
 	}
-	if len(st.PreviousTokens) > 0 {
-		prev := make([]TokenSecrets, len(st.PreviousTokens))
-		anyPrev := false
-		for i, tok := range st.PreviousTokens {
-			prev[i] = TokenSecrets{
-				AccessToken:  tok.AccessToken,
-				RefreshToken: tok.RefreshToken,
-				Raw:          tok.Raw,
-			}
-			if prev[i].hasSecrets() {
-				anyPrev = true
-			}
-		}
-		if anyPrev {
-			bundle.PreviousTokens = prev
-		}
-	}
 	return bundle
 }
 
-func applySecrets(st *State, bundle *SecretBundle) {
+func hasInMemoryHistoryRefresh(st *State) bool {
+	for _, tok := range st.PreviousTokens {
+		if tok.RefreshToken != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func hasHistoryFingerprints(st *State) bool {
+	for _, tok := range st.PreviousTokens {
+		if tok.RefreshFingerprint != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func applyPrimarySecrets(st *State, bundle *SecretBundle) {
 	if st == nil || bundle == nil {
 		return
 	}
@@ -183,15 +241,6 @@ func applySecrets(st *State, bundle *SecretBundle) {
 	if st.CurrentToken != nil && bundle.CurrentToken != nil {
 		st.CurrentToken.AccessToken = bundle.CurrentToken.AccessToken
 		st.CurrentToken.RefreshToken = bundle.CurrentToken.RefreshToken
-		st.CurrentToken.Raw = bundle.CurrentToken.Raw
-	}
-	for i := range st.PreviousTokens {
-		if i >= len(bundle.PreviousTokens) {
-			break
-		}
-		st.PreviousTokens[i].AccessToken = bundle.PreviousTokens[i].AccessToken
-		st.PreviousTokens[i].RefreshToken = bundle.PreviousTokens[i].RefreshToken
-		st.PreviousTokens[i].Raw = bundle.PreviousTokens[i].Raw
 	}
 }
 

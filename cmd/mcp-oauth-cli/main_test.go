@@ -835,7 +835,61 @@ func TestSecretStoreModesAndLogout(t *testing.T) {
 	if diskLoaded.SecretID != "" || diskLoaded.CurrentToken == nil || diskLoaded.CurrentToken.AccessToken != "file-access" {
 		t.Fatalf("file secret-store did not persist raw token on disk: %#v", diskLoaded)
 	}
+
+	// Mixed mode: state created in keyring mode, logout invoked with --secret-store=file
+	// must still delete keyring secrets (or fail without clearing SecretID if unreachable).
+	mixedFile := filepath.Join(dir, "mixed.json")
+	mixedStore := secretstore.NewMemoryStore()
+	mixedState := &state.State{
+		Discovery: &state.DiscoveryState{ServerURL: "https://mcp.example.com/mcp"},
+		Client:    &state.ClientState{ClientID: "c2", ClientSecret: "s2"},
+	}
+	state.SetToken(mixedState, state.TokenState{AccessToken: "a-prev", RefreshToken: "r-prev"})
+	state.SetToken(mixedState, state.TokenState{AccessToken: "a-curr", RefreshToken: "r-curr"})
+	if err := state.SaveWithSecrets(mixedFile, mixedState, mixedStore); err != nil {
+		t.Fatal(err)
+	}
+	mixedSecretID := mixedState.SecretID
+
+	// Unreachable keyring must fail without clearing SecretID on disk.
+	brokenRT := &Runtime{Stdout: io.Discard, Stderr: io.Discard, SecretStore: failingSecretStore{err: errors.New("dbus unavailable")}}
+	if err := (&LogoutCmd{}).Run(&CLI{State: mixedFile, SecretStore: "file", Format: "json"}, brokenRT); err == nil {
+		t.Fatal("expected logout in file mode to fail when keyring is unreachable for keyring-backed state")
+	}
+	preserved, err := state.Load(mixedFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if preserved.SecretID != mixedSecretID {
+		t.Fatalf("SecretID was cleared despite keyring failure: got %q, want %q", preserved.SecretID, mixedSecretID)
+	}
+
+	// Reachable keyring deletes both primary and historical entries even with --secret-store=file.
+	out.Reset()
+	mixedRT := &Runtime{Stdout: &out, Stderr: io.Discard, SecretStore: mixedStore}
+	if err := (&LogoutCmd{}).Run(&CLI{State: mixedFile, SecretStore: "file", Format: "json"}, mixedRT); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mixedStore.Get(mixedSecretID); !errors.Is(err, secretstore.ErrNotFound) {
+		t.Fatalf("primary keyring secret still present after mixed-mode logout: %v", err)
+	}
+	if _, err := mixedStore.Get(mixedSecretID + "/prev/0"); !errors.Is(err, secretstore.ErrNotFound) {
+		t.Fatalf("historical keyring secret still present after mixed-mode logout: %v", err)
+	}
+	clearedMixed, err := state.Load(mixedFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if clearedMixed.SecretID != "" || clearedMixed.CurrentToken != nil {
+		t.Fatalf("unexpected state after mixed-mode logout: %#v", clearedMixed)
+	}
 }
+
+type failingSecretStore struct{ err error }
+
+func (f failingSecretStore) Get(string) (string, error) { return "", f.err }
+func (f failingSecretStore) Set(string, string) error   { return f.err }
+func (f failingSecretStore) Delete(string) error        { return f.err }
 
 func TestNewLoggerLevelsAndFormats(t *testing.T) {
 	levelCases := []struct {
