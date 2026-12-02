@@ -184,13 +184,10 @@ func (r *codeReceiver) deliverAuth(result *auth.AuthorizationResult) bool {
 	return delivered
 }
 
-func (r *codeReceiver) deliverErr(err error) bool {
-	delivered := false
+func (r *codeReceiver) deliverErr(err error) {
 	r.once.Do(func() {
 		r.errChan <- err
-		delivered = true
 	})
-	return delivered
 }
 
 func (r *codeReceiver) handleRedirect(w http.ResponseWriter, req *http.Request) {
@@ -261,14 +258,15 @@ func openBrowser(rawURL string) error {
 	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 		return fmt.Errorf("refusing to open non-HTTP(S) URL scheme %q", parsed.Scheme)
 	}
+	target := parsed.String()
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
-		cmd = exec.Command("open", rawURL)
+		cmd = exec.Command("open", target) //nolint:gosec // scheme validated as http/https above
 	case "windows":
-		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", rawURL)
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", target) //nolint:gosec // scheme validated as http/https above
 	default:
-		cmd = exec.Command("xdg-open", rawURL)
+		cmd = exec.Command("xdg-open", target) //nolint:gosec // scheme validated as http/https above
 	}
 	return cmd.Start()
 }
@@ -278,7 +276,7 @@ func tokenStateFromOAuth(tok *oauth2.Token) *state.TokenState {
 		return nil
 	}
 	scope, _ := tok.Extra("scope").(string)
-	raw, _ := json.Marshal(tok)
+	raw, _ := json.Marshal(tok) //nolint:gosec // intentional serialization for 0600 state file
 	return &state.TokenState{
 		AccessToken:  tok.AccessToken,
 		TokenType:    tok.TokenType,
