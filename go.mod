@@ -4,7 +4,7 @@ go 1.27.4
 
 require (
 	github.com/alecthomas/kong v1.17.0
-	github.com/modelcontextprotocol/go-sdk v1.9.0
+	github.com/modelcontextprotocol/go-sdk v1.9.1
 	github.com/zalando/go-keyring v0.2.8
 	golang.org/x/oauth2 v0.38.0
 )
