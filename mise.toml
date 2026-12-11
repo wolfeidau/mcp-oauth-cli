@@ -5,7 +5,7 @@ lockfile = true
 [tools]
 cosign = "3.1.6"
 gh = "2.106.1"
-go = "1.27.4"
+go = "1.27.5"
 golangci-lint = "2.15.0"
 goreleaser = "2.20.5"
 shellcheck = "0.12.0"
